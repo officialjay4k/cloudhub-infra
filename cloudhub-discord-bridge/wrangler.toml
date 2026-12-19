@@ -1,0 +1,21 @@
+name = "cloudhub-discord-bridge"
+main = "index.js"
+compatibility_date = "2026-12-19"
+preview_urls = false
+
+[[kv_namespaces]]
+binding = "STATE"
+id = "1d614b210e284feda9b0ffbfa8ce3dc3"
+
+[triggers]
+crons = ["*/1 * * * *"]
+
+[observability]
+enabled = true
+
+[vars]
+MANAGER_ID = "1160c9e5b0fa4e7daa05e954ef7b72dd"
+CHANNEL_ID = "1556078774184059001"
+USER_ID = "1330345254963904524"
+DISCORD_PUBLIC_KEY = "5bd0f582c18d05988bc33ec6879bcba0be8b6e9b99deb7a30f5df06654896432"
+VERCEL_PROJECT_ID = "prj_uqV4Oe4Of47gG4vKKQVSnuM7S479"

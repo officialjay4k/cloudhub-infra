@@ -1,0 +1,10 @@
+name = "cloudhub-watchdog"
+main = "index.js"
+compatibility_date = "2026-12-19"
+
+[[services]]
+binding = "MAIN"
+service = "cloudhub-discord-bridge"
+
+[triggers]
+crons = ["*/5 * * * *"]
