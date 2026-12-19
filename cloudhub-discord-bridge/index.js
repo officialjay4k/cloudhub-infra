@@ -332,6 +332,14 @@ function fmtTokens(n) {
   return String(v);
 }
 
+function fmtBytes(n) {
+  const v = Number(n || 0);
+  if (v >= 1024 * 1024 * 1024) return `${(v / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(0)} MB`;
+  if (v >= 1024) return `${(v / 1024).toFixed(0)} KB`;
+  return `${v} B`;
+}
+
 function contextPct(info) {
   const u = (info && info.metrics && info.metrics.accumulated_token_usage) || {};
   if (!u.context_window) return null;
@@ -1558,6 +1566,27 @@ async function formatQuota(env) {
   } else {
     lines.push("⚠️ **Supabase v2** — project ref not configured.", "");
   }
+  const audit = await kvGet(env, "supabase_audit", null);
+  if (audit) {
+    const dbPct = audit.db_bytes
+      ? Math.round((audit.db_bytes / (500 * 1024 * 1024)) * 100)
+      : null;
+    const stPct = audit.storage_bytes
+      ? Math.round((audit.storage_bytes / (1024 * 1024 * 1024)) * 100)
+      : null;
+    lines.push(
+      `🗄️ **DB:** ${audit.db_pretty || fmtBytes(audit.db_bytes)} / 500 MB${dbPct != null ? ` (${dbPct}%)` : ""}${dbPct != null && dbPct >= 70 ? " ⚠️" : ""}`,
+      `🖼️ **Storage:** ${audit.storage_pretty || fmtBytes(audit.storage_bytes)} / 1 GB${stPct != null ? ` (${stPct}%)` : ""}${stPct != null && stPct >= 70 ? " ⚠️" : ""}`,
+      `🕒 Measured: ${etDateTime(audit.measured_at)}`,
+      "",
+    );
+    if (audit.egress_gb != null || audit.mau != null) {
+      lines.push(
+        `📡 Egress: ${audit.egress_gb ?? "?"} GB · 👥 MAU: ${audit.mau ?? "?"}`,
+        "",
+      );
+    }
+  }
   const deployCount = await getVercelDeployCount(env);
   if (deployCount) {
     lines.push(
@@ -2240,6 +2269,29 @@ async function getEscalation(env, id) {
   return Response.json({ ok: true, escalations: out });
 }
 
+async function handleSupabaseAudit(request, env) {
+  const body = await request.json();
+  const audit = {
+    db_bytes: Number(body.db_bytes) || 0,
+    db_pretty: String(body.db_pretty || ""),
+    storage_bytes: Number(body.storage_bytes) || 0,
+    storage_pretty: String(body.storage_pretty || ""),
+    objects: Number(body.objects) || 0,
+    egress_gb: body.egress_gb == null ? null : Number(body.egress_gb),
+    mau: body.mau == null ? null : Number(body.mau),
+    measured_at: nowIso(),
+    source: String(body.source || "manager"),
+  };
+  await kvPut(env, "supabase_audit", audit);
+  await sendToChannel(
+    env,
+    "cost",
+    `🗄️ **Supabase audit** — DB ${audit.db_pretty || fmtBytes(audit.db_bytes)} · Storage ${audit.storage_pretty || fmtBytes(audit.storage_bytes)} · ${audit.objects} objects\n` +
+      `📡 Egress: ${audit.egress_gb ?? "?"} GB · 👥 MAU: ${audit.mau ?? "?"}`,
+  );
+  return Response.json({ ok: true, audit });
+}
+
 async function handleTasks(request, env) {
   if (request.method === "GET") {
     return Response.json({ ok: true, tasks: await getTasks(env) });
@@ -2471,6 +2523,10 @@ export default {
         body.source || "overseer",
       );
       return Response.json(result, { status: result.ok ? 200 : 400 });
+    }
+    if (url.pathname === "/supabase-audit" && request.method === "POST") {
+      if (!isManager) return new Response("forbidden", { status: 403 });
+      return handleSupabaseAudit(request, env);
     }
 
     const debugAction =
