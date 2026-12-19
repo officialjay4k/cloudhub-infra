@@ -143,6 +143,27 @@ const COMMANDS = [
       { type: 3, name: "id", description: "Task id or title", required: true },
     ],
   },
+  {
+    name: "answer",
+    description: "Answer a manager escalation",
+    type: 1,
+    options: [
+      {
+        type: 3,
+        name: "id",
+        description: "Escalation ID",
+        required: true,
+        max_length: 16,
+      },
+      {
+        type: 3,
+        name: "text",
+        description: "Your answer",
+        required: true,
+        max_length: 4000,
+      },
+    ],
+  },
   { name: "launch", description: "Show the launch checklist", type: 1 },
   {
     name: "launch-item",
@@ -1089,7 +1110,7 @@ async function maybeRunAiCheck(env, force = false) {
   if (await managerIsRunning(env)) return;
   await sendManager(
     env,
-    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, and /workspace/project/context_brief.md — follow the standing orders exactly. Then inspect both chats and act per policy. Hard rule: extraction must never stop until the entire site (excluding the player/streaming backend) is production-ready; re-task it immediately if idle or errored. Report only on streaming; do not report on extraction. If the user has been away more than 45 minutes, keep reversible work moving; only wait if truly blocked. Send a Discord update. Do not create new conversations or sandboxes.",
+    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, and /workspace/project/context_brief.md — follow the standing orders exactly. Then inspect both chats and act per policy. Hard rule: extraction must never stop until the entire site (excluding the player/streaming backend) is production-ready; re-task it immediately if idle or errored. Report only on streaming; do not report on extraction. If the user has been away more than 45 minutes, keep reversible work moving; only wait if truly blocked. Internal AI check: if you have a user-facing streaming report or a real 'test this' milestone, send it; otherwise reply `[AI-ONLY]` and do not post to Discord. Do not create new conversations or sandboxes.",
   );
   await env.STATE.put("last_ai_check_at", nowIso());
 }
@@ -1660,6 +1681,13 @@ async function handleInteraction(env, interaction) {
             content = `📋 Task \`${task.id}\` posted in #tasks (${n} parts).`;
           }
         }
+      } else if (name === "answer") {
+        const id = optionValue(interaction, "id");
+        const text = optionValue(interaction, "text");
+        const result = await answerEscalation(env, id, text, "user");
+        content = result.ok
+          ? `✅ Answered escalation \`${id}\`.`
+          : `❌ ${result.error}`;
       } else if (name === "launch") {
         const text = await formatLaunch(env);
         if (text.length <= 1800) {
@@ -2111,6 +2139,107 @@ async function handleState(request, env) {
   return Response.json({ ok: true });
 }
 
+async function createEscalation(request, env) {
+  const body = await request.json();
+  const question = String(body.question || "").trim();
+  if (!question) {
+    return new Response("question required", { status: 400 });
+  }
+  const urgency = ["blocked", "soon", "fyi"].includes(body.urgency)
+    ? body.urgency
+    : "soon";
+  const context = String(body.context || "").slice(0, 4000);
+
+  const now = Date.now();
+  const rate = (await kvGet(env, "escalation_rate", [])) || [];
+  const recent = rate.filter((t) => now - Date.parse(t) < 60 * 60 * 1000);
+  if (recent.length >= 3) {
+    return Response.json(
+      { ok: false, error: "rate limit: max 3 escalations per hour" },
+      { status: 429 },
+    );
+  }
+  recent.push(nowIso());
+  await kvPut(env, "escalation_rate", recent);
+
+  const id = crypto.randomUUID().slice(0, 8);
+  const esc = {
+    id,
+    question: question.slice(0, 4000),
+    context,
+    urgency,
+    status: "open",
+    created_at: nowIso(),
+    answer: null,
+  };
+  await kvPut(env, `escalation:${id}`, esc);
+
+  const text =
+    `🛰️ **Manager escalation** \`${id}\` · ${urgency}\n` +
+    `❓ **Question:** ${esc.question}\n` +
+    (context ? `🧩 **Context:** ${context}\n` : "") +
+    `👉 Answer with \`/answer id:${id} text:<...>\` or reply in #decisions.`;
+  let prefix = "";
+  if (urgency === "blocked") {
+    const roleId = await env.STATE.get("alert_role_id");
+    if (roleId) prefix = `<@&${roleId}> `;
+  }
+  await sendToChannel(env, "decisions", (prefix + text).slice(0, 1800));
+  return Response.json({ ok: true, id, escalation: esc });
+}
+
+async function answerEscalation(env, id, answer, source = "overseer") {
+  const cleanId = String(id || "").trim();
+  const text = String(answer || "").trim();
+  if (!cleanId || !text) {
+    return { ok: false, error: "id and answer required" };
+  }
+  const key = `escalation:${cleanId}`;
+  const esc = await kvGet(env, key, null);
+  if (!esc) {
+    return { ok: false, error: "escalation not found" };
+  }
+  if (esc.status === "answered") {
+    return { ok: false, error: "already answered", escalation: esc };
+  }
+  esc.status = "answered";
+  esc.answer = text.slice(0, 4000);
+  esc.answered_at = nowIso();
+  esc.answered_by = source;
+  await kvPut(env, key, esc);
+
+  await sendManager(
+    env,
+    `📨 **Overseer answer** to escalation \`${cleanId}\` (${source}):\n${esc.answer}\n\n❓ ${esc.question}`.slice(
+      0,
+      1800,
+    ),
+  );
+  await sendToChannel(
+    env,
+    "decisions",
+    `✅ **Escalation answered** \`${cleanId}\` by ${source}.\n${esc.answer.slice(0, 1500)}`,
+  );
+  return { ok: true, escalation: esc };
+}
+
+async function getEscalation(env, id) {
+  if (id) {
+    const esc = await kvGet(env, `escalation:${id}`, null);
+    if (!esc) {
+      return new Response("not found", { status: 404 });
+    }
+    return Response.json({ ok: true, escalation: esc });
+  }
+  const list = await env.STATE.list({ prefix: "escalation:" });
+  const out = [];
+  for (const k of list.keys || []) {
+    const esc = await kvGet(env, k.name, null);
+    if (esc && esc.status === "open") out.push(esc);
+  }
+  return Response.json({ ok: true, escalations: out });
+}
+
 async function handleTasks(request, env) {
   if (request.method === "GET") {
     return Response.json({ ok: true, tasks: await getTasks(env) });
@@ -2315,6 +2444,33 @@ export default {
     if (url.pathname === "/tasks") {
       if (!isWorker) return new Response("forbidden", { status: 403 });
       return handleTasks(request, env);
+    }
+
+    const managerKey =
+      request.headers.get("X-Manager-Key") || url.searchParams.get("key");
+    const isManager = !!(env.MANAGER_KEY && managerKey === env.MANAGER_KEY);
+    if (url.pathname === "/escalate" && request.method === "POST") {
+      if (!isManager) return new Response("forbidden", { status: 403 });
+      return createEscalation(request, env);
+    }
+    if (url.pathname === "/escalate" && request.method === "GET") {
+      if (!isManager) return new Response("forbidden", { status: 403 });
+      return getEscalation(env, url.searchParams.get("id"));
+    }
+    if (url.pathname === "/escalate/answer" && request.method === "POST") {
+      const overseerKey =
+        request.headers.get("X-Overseer-Key") || url.searchParams.get("key");
+      if (!env.OVERSEER_KEY || overseerKey !== env.OVERSEER_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const body = await request.json();
+      const result = await answerEscalation(
+        env,
+        body.id,
+        body.answer,
+        body.source || "overseer",
+      );
+      return Response.json(result, { status: result.ok ? 200 : 400 });
     }
 
     const debugAction =
