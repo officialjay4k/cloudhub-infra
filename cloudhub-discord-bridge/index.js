@@ -1130,6 +1130,7 @@ async function maybeMirrorManager(env, force = false) {
   for (const e of newEvents) {
     const text = eventText(e);
     if (!text || text.length < 10) continue;
+    if (text.trimStart().toLowerCase().startsWith("[ai-only]")) continue;
     const probe = text.replace(/\s+/g, " ").slice(0, 80);
     if (recentTexts.some((t) => t.includes(probe))) continue;
     const ok = await sendToChannel(env, "manager", text.slice(0, 1800));
