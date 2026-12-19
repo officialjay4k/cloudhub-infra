@@ -9,7 +9,6 @@
 const DISCORD_API = "https://discord.com/api/v10";
 const OPENHANDS_API = "https://app.all-hands.dev";
 const MANAGER_ID = "1160c9e5b0fa4e7daa05e954ef7b72dd";
-const MANAGER_LINK = `https://app.all-hands.dev/canvas/conversations/${MANAGER_ID}`;
 const TARGETS = [
   {
     id: "f9a06c3c45114d6aba75da5168376877",
@@ -48,6 +47,8 @@ const CHANNEL_DEFS = [
   { key: "daily", name: "☀️・daily", topic: "☀️ Daily morning brief" },
   { key: "system", name: "🔧・system", topic: "🔧 Worker health, uptime, state snapshots" },
   { key: "audit", name: "🗂️・audit", topic: "🗂️ Commands and decisions log" },
+  { key: "launch", name: "🚀・launch", topic: "🚀 Launch checklist and go/no-go" },
+  { key: "tests", name: "🧪・tests", topic: "🧪 Smoke and visual test results" },
 ];
 const CHAT_CHOICES = [
   { name: "Streaming", value: "streaming" },
@@ -103,7 +104,13 @@ const COMMANDS = [
           { name: "done", value: "done" },
         ],
       },
-      { type: 3, name: "title", description: "Task title or id", required: true },
+      {
+        type: 3,
+        name: "title",
+        description: "Task title or id",
+        required: true,
+        max_length: 6000,
+      },
       {
         type: 3,
         name: "priority",
@@ -128,6 +135,53 @@ const COMMANDS = [
       },
     ],
   },
+  {
+    name: "task-show",
+    description: "Show the full task text",
+    type: 1,
+    options: [
+      { type: 3, name: "id", description: "Task id or title", required: true },
+    ],
+  },
+  { name: "launch", description: "Show the launch checklist", type: 1 },
+  {
+    name: "launch-item",
+    description: "Add or update a launch checklist item",
+    type: 1,
+    options: [
+      {
+        type: 3,
+        name: "action",
+        description: "add, done, or undo",
+        required: true,
+        choices: [
+          { name: "add", value: "add" },
+          { name: "done", value: "done" },
+          { name: "undo", value: "undo" },
+        ],
+      },
+      { type: 3, name: "title", description: "Item id or label", required: true },
+    ],
+  },
+  { name: "flags", description: "Show feature flags", type: 1 },
+  {
+    name: "flag",
+    description: "Turn a feature flag on or off",
+    type: 1,
+    options: [
+      {
+        type: 3,
+        name: "action",
+        description: "on or off",
+        required: true,
+        choices: [
+          { name: "on", value: "on" },
+          { name: "off", value: "off" },
+        ],
+      },
+      { type: 3, name: "name", description: "Flag name", required: true },
+    ],
+  },
 ];
 const GUARD_COMPONENTS = [
   {
@@ -144,6 +198,53 @@ const GUARD_COMPONENTS = [
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+const ET_TZ = "America/New_York";
+
+function etParts(date = new Date()) {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: ET_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    timeZoneName: "short",
+  });
+  const parts = Object.fromEntries(
+    fmt.formatToParts(date).map((p) => [p.type, p.value]),
+  );
+  let hour = Number(parts.hour);
+  if (hour === 24) hour = 0;
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    time: `${String(hour).padStart(2, "0")}:${parts.minute}`,
+    label: parts.timeZoneName || "ET",
+    hour,
+    minute: Number(parts.minute),
+  };
+}
+
+function etTime(date = new Date()) {
+  const p = etParts(date);
+  return `${p.time} ${p.label}`;
+}
+
+function etDate(date = new Date()) {
+  return etParts(date).date;
+}
+
+function etHour(date = new Date()) {
+  return etParts(date).hour;
+}
+
+function etDateTime(value) {
+  const d = value ? new Date(value) : new Date();
+  if (Number.isNaN(d.getTime())) return "unknown";
+  const p = etParts(d);
+  return `${p.date} ${p.time} ${p.label}`;
 }
 
 function parseTs(value) {
@@ -259,7 +360,7 @@ async function addTask(
   const tasks = await getTasks(env);
   const task = {
     id: crypto.randomUUID().slice(0, 8),
-    title: String(title).slice(0, 200),
+    title: String(title).slice(0, 6000),
     status: "backlog",
     source,
     priority,
@@ -269,9 +370,11 @@ async function addTask(
   tasks.push(task);
   await saveTasks(env, tasks);
   if (notify) {
+    const preview =
+      task.title.length > 500 ? `${task.title.slice(0, 500)}…` : task.title;
     await sendManager(
       env,
-      `📋 **New task added** \`${task.id}\`: ${task.title}\nReview and assign it to the right chat when ready.`,
+      `📋 **New task added** \`${task.id}\`: ${preview}\nReview and assign it to the right chat when ready. Full text: GET /tasks (id ${task.id}).`,
     );
   }
   return task;
@@ -313,11 +416,91 @@ async function formatTasks(env) {
         t.priority === "P0" ? "🔴" : t.priority === "P1" ? "🟡" : "⚪";
       const lIcon =
         t.lane === "streaming" ? "🎬" : t.lane === "extraction" ? "🧪" : "🤖";
-      lines.push(`↳ \`${t.id}\` ${pIcon} ${lIcon} ${who}${t.title}`);
+      const preview =
+        t.title.length > 160 ? `${t.title.slice(0, 160)}…` : t.title;
+      lines.push(`↳ \`${t.id}\` ${pIcon} ${lIcon} ${who}${preview}`);
     }
     lines.push("");
   }
   return lines.join("\n").trim();
+}
+
+const DEFAULT_LAUNCH = [
+  { id: "core-pages", label: "Core pages load", done: false },
+  { id: "auth", label: "Auth/accounts", done: false },
+  { id: "profiles", label: "Profiles + pfps", done: false },
+  { id: "streaming", label: "Streaming (Anivexa)", done: false },
+  { id: "comments", label: "Comments", done: false },
+  { id: "lists", label: "Lists/watchlist + AniList import", done: false },
+  { id: "history", label: "Watch history + episode progress", done: false },
+  { id: "credits", label: "Credits/shards/XP/level/rank", done: false },
+  { id: "leaderboard", label: "Leaderboard", done: false },
+  { id: "admin", label: "Admin/mod panel", done: false },
+  { id: "settings", label: "Settings wired", done: false },
+  { id: "news", label: "News", done: false },
+  { id: "community", label: "Community compose + votes", done: false },
+  { id: "mobile", label: "Mobile 390/768/1440", done: false },
+  { id: "quota", label: "Supabase quota under 70%", done: false },
+  { id: "backup", label: "Backup + restore drill", done: false },
+  { id: "flags", label: "Feature flags hide unfinished features", done: false },
+];
+const DEFAULT_FLAGS = {
+  rebrand: false,
+  data_migration: false,
+  anilist_import: true,
+  comments: true,
+  community: true,
+  news: true,
+  admin_panel: true,
+  optimization: false,
+};
+
+async function getLaunch(env) {
+  let items = await kvGet(env, "launch_checklist", null);
+  if (!items) {
+    items = DEFAULT_LAUNCH;
+    await kvPut(env, "launch_checklist", items);
+  }
+  return items;
+}
+
+async function saveLaunch(env, items) {
+  await kvPut(env, "launch_checklist", items);
+}
+
+async function getFlags(env) {
+  let flags = await kvGet(env, "feature_flags", null);
+  if (!flags) {
+    flags = DEFAULT_FLAGS;
+    await kvPut(env, "feature_flags", flags);
+  }
+  return flags;
+}
+
+async function saveFlags(env, flags) {
+  await kvPut(env, "feature_flags", flags);
+}
+
+async function formatLaunch(env) {
+  const items = await getLaunch(env);
+  const done = items.filter((i) => i.done).length;
+  const lines = [
+    `🚀 **Launch checklist** — ${done}/${items.length} done`,
+    "",
+  ];
+  for (const i of items) {
+    lines.push(`${i.done ? "✅" : "⬜"} ${i.label} \`${i.id}\``);
+  }
+  return lines.join("\n");
+}
+
+async function formatFlags(env) {
+  const flags = await getFlags(env);
+  const lines = ["🚩 **Feature flags**", ""];
+  for (const [k, v] of Object.entries(flags)) {
+    lines.push(`${v ? "🟢" : "🔴"} \`${k}\``);
+  }
+  return lines.join("\n");
 }
 
 async function oh(env, method, path, body) {
@@ -347,7 +530,7 @@ async function discordGet(env, path) {
 async function sendDiscord(env, text, components = null, channelId = null) {
   if (env.DRY_RUN) {
     console.log("[DRY RUN] Discord:\n" + text);
-    return;
+    return true;
   }
   const payload = {
     content: text.slice(0, 1900),
@@ -370,24 +553,28 @@ async function sendDiscord(env, text, components = null, channelId = null) {
       },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) {
-      console.log(`Discord bot message ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    }
-    return;
+    if (res.ok) return true;
+    console.log(`Discord bot message ${res.status}: ${(await res.text()).slice(0, 200)}`);
   }
 
   if (!env.DISCORD_MANAGER_WEBHOOK_URL) {
     console.log("No DISCORD_MANAGER_WEBHOOK_URL");
-    return;
+    return false;
   }
+  // Fallback: text only. Buttons on a non-application webhook may not work.
   const res = await fetchWithRetry(env.DISCORD_MANAGER_WEBHOOK_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      content: payload.content,
+      allowed_mentions: payload.allowed_mentions,
+    }),
   });
   if (!res.ok) {
     console.log(`Discord webhook ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    return false;
   }
+  return true;
 }
 
 async function sendOrEditGuardCard(env, text, components = null) {
@@ -475,6 +662,8 @@ async function channelIdFor(env, key) {
     daily: "daily_channel_id",
     system: "system_channel_id",
     audit: "audit_channel_id",
+    launch: "launch_channel_id",
+    tests: "tests_channel_id",
   };
   const kvKey = map[key];
   if (!kvKey) return env.CHANNEL_ID;
@@ -486,9 +675,17 @@ async function sendToChannel(env, key, text, components = null) {
   return sendDiscord(env, text, components, channelId);
 }
 
+async function sendLong(env, key, text) {
+  const chunks = text.match(/[\s\S]{1,1800}/g) || [];
+  for (const chunk of chunks) {
+    await sendToChannel(env, key, chunk);
+  }
+  return chunks.length;
+}
+
 async function audit(env, text) {
   try {
-    await sendToChannel(env, "audit", `🗂️ ${text}`);
+    await sendToChannel(env, "audit", `🗂️ [${etTime()}] ${text}`);
   } catch (e) {
     console.log("audit failed:", e);
   }
@@ -583,7 +780,8 @@ async function pollReplies(env, channelId, lastKey, label) {
       `User replied in #${label} to ${ref} saying: ${m.content}`,
     );
   }
-  await env.STATE.put(lastKey, newest.id);
+  const newestUser = toForward.length ? toForward[toForward.length - 1] : null;
+  await env.STATE.put(lastKey, newestUser ? newestUser.id : newest.id);
 }
 
 async function handleDiscordReplies(env) {
@@ -593,6 +791,42 @@ async function handleDiscordReplies(env) {
   if (decisions) {
     await pollReplies(env, decisions, "last_decisions_message_id", "decisions");
   }
+}
+
+async function repliesDebug(env) {
+  const managerId = env.CHANNEL_ID;
+  const decisionsId = await env.STATE.get("decisions_channel_id");
+  const lastManager = await env.STATE.get("last_message_id");
+  const lastDecisions = await env.STATE.get("last_decisions_message_id");
+  const managerMsgs =
+    (await discordGet(env, `/channels/${managerId}/messages?limit=10`)) || [];
+  const decisionsMsgs = decisionsId
+    ? (await discordGet(env, `/channels/${decisionsId}/messages?limit=10`)) || []
+    : [];
+  const slim = (m) => ({
+    id: m.id,
+    author: m.author && m.author.username,
+    author_id: m.author && m.author.id,
+    bot: m.author && m.author.bot,
+    content: String(m.content || "").slice(0, 240),
+    timestamp: m.timestamp,
+    referenced: String(
+      (m.referenced_message && m.referenced_message.content) || "",
+    ).slice(0, 120),
+  });
+  return Response.json({
+    user_id: env.USER_ID,
+    manager: {
+      channel_id: managerId,
+      last_message_id: lastManager,
+      messages: managerMsgs.map(slim),
+    },
+    decisions: {
+      channel_id: decisionsId,
+      last_decisions_message_id: lastDecisions,
+      messages: decisionsMsgs.map(slim),
+    },
+  });
 }
 
 async function runGuard(env, force = false) {
@@ -712,6 +946,7 @@ async function runGuard(env, force = false) {
           `✅ **WATCHER FINISHED** — ${target.title}\n` +
             `🆔 \`${target.id}\`\n` +
             `📌 Status: ${status} · Sandbox: ${sandbox}\n` +
+            `🕒 ${etTime()}\n` +
             `📝 Last message: ${assistantText.replace(/\n/g, " ").slice(0, 500)}\n` +
             `👉 Verify whether this is actually done; if yes, tell the user. If not, nudge the chat to continue.`,
         );
@@ -729,6 +964,7 @@ async function runGuard(env, force = false) {
           `🚨 **WATCHER ALERT** — ${target.title}\n` +
             `🆔 \`${target.id}\`\n` +
             `📌 Status: ${status} · Sandbox: ${sandbox}\n` +
+            `🕒 ${etTime()}\n` +
             `🧩 Reason: ${reason}\n` +
             `📝 Last event: ${(eventText(latest) || "").replace(/\n/g, " ").slice(0, 400)}\n` +
             `👉 Decide whether to nudge the chat, resume it, or escalate to the user.`,
@@ -827,13 +1063,12 @@ async function runGuard(env, force = false) {
   }
 
   const checkText =
-    `🛡️ **ReAnime Check** · ${new Date().toISOString().slice(11, 16)} UTC\n\n` +
+    `🛡️ **ReAnime Check** · ${etTime()}\n\n` +
     managerLines.join("\n\n") +
     (deployCount
       ? `\n\n📦 **Deploys today:** ${deployCount.count}/${deployCount.limit}${deployCount.count >= 90 ? " ⚠️" : ""}`
       : "") +
     `\n\n🧠 **Context:** ${contextLine}` +
-    `\n🧠 **Manager:** ${MANAGER_LINK}` +
     (alerts.length
       ? `\n📣 ${alerts.length} alert(s) sent to the manager.`
       : "\n✨ No alerts.");
@@ -857,6 +1092,52 @@ async function maybeRunAiCheck(env, force = false) {
     "Scheduled AI check. Inspect both chats and act per policy. If the user has been away more than 45 minutes, keep reversible work moving; only wait if truly blocked. Send a Discord update. Do not create new conversations or sandboxes.",
   );
   await env.STATE.put("last_ai_check_at", nowIso());
+}
+
+async function maybeMirrorManager(env, force = false) {
+  if (!force) {
+    const last = await env.STATE.get("last_mirror_check_at");
+    if (last && Date.now() - Date.parse(last) < 60 * 1000) return;
+  }
+  await env.STATE.put("last_mirror_check_at", nowIso());
+
+  const data = await oh(
+    env,
+    "GET",
+    `/api/v1/conversation/${MANAGER_ID}/events/search?kind__eq=MessageEvent&limit=5&sort_order=TIMESTAMP_DESC`,
+  );
+  const events = (data.items || []).filter((e) => e.source === "agent");
+  if (!events.length) return;
+
+  const lastId = await env.STATE.get("last_mirrored_manager_event_id");
+  let newEvents;
+  if (!lastId) {
+    newEvents = [events[0]];
+  } else {
+    const idx = events.findIndex((e) => e.id === lastId);
+    newEvents = idx === -1 ? events.slice(0, 3) : events.slice(0, idx);
+  }
+  newEvents = newEvents.reverse();
+
+  const recent =
+    (await discordGet(env, `/channels/${env.CHANNEL_ID}/messages?limit=10`)) ||
+    [];
+  const recentTexts = recent.map((m) =>
+    String(m.content || "").replace(/\s+/g, " "),
+  );
+
+  let allOk = true;
+  for (const e of newEvents) {
+    const text = eventText(e);
+    if (!text || text.length < 10) continue;
+    const probe = text.replace(/\s+/g, " ").slice(0, 80);
+    if (recentTexts.some((t) => t.includes(probe))) continue;
+    const ok = await sendToChannel(env, "manager", text.slice(0, 1800));
+    if (!ok) allOk = false;
+  }
+  if (allOk) {
+    await env.STATE.put("last_mirrored_manager_event_id", events[0].id);
+  }
 }
 
 async function maybeUptimeCheck(env, force = false) {
@@ -889,14 +1170,14 @@ async function maybeUptimeCheck(env, force = false) {
   const wasDown = (await env.STATE.get("site_down")) === "1";
   if (!ok) {
     if (!wasDown) {
-      const text = `🚨 **Site down** — ch.4kun.top ${err ? `error: ${err}` : `returned ${status}`}.`;
+      const text = `🚨 **Site down** — ch.4kun.top ${err ? `error: ${err}` : `returned ${status}`}.\n🕒 ${etTime()}`;
       await sendAlertDiscord(env, text, GUARD_COMPONENTS);
       await sendToChannel(env, "system", text, GUARD_COMPONENTS);
       await sendManager(env, text);
       await env.STATE.put("site_down", "1");
     }
   } else if (wasDown) {
-    const text = `✅ **Site back up** — ch.4kun.top returned ${status}.`;
+    const text = `✅ **Site back up** — ch.4kun.top returned ${status}.\n🕒 ${etTime()}`;
     await sendAlertDiscord(env, text, GUARD_COMPONENTS);
     await sendToChannel(env, "system", text, GUARD_COMPONENTS);
     await sendManager(env, text);
@@ -937,11 +1218,11 @@ async function maybeUptimeRobotCheck(env, force = false) {
     if (old === undefined) continue;
     if ((status === 8 || status === 9) && old === 2) {
       alerts.push(
-        `🚨 **UptimeRobot** — ${m.friendly_name} is **DOWN**\n🔗 ${m.url || ""}`,
+        `🚨 **UptimeRobot** — ${m.friendly_name} is **DOWN**\n🔗 ${m.url || ""}\n🕒 ${etTime()}`,
       );
     } else if (status === 2 && (old === 8 || old === 9)) {
       alerts.push(
-        `✅ **UptimeRobot** — ${m.friendly_name} is back **UP**\n🔗 ${m.url || ""}`,
+        `✅ **UptimeRobot** — ${m.friendly_name} is back **UP**\n🔗 ${m.url || ""}\n🕒 ${etTime()}`,
       );
     }
   }
@@ -957,10 +1238,50 @@ async function maybeUptimeRobotCheck(env, force = false) {
   }
 }
 
+const SMOKE_URLS = [
+  { name: "Home", url: "https://ch.4kun.top/" },
+  { name: "Home page", url: "https://ch.4kun.top/home" },
+  { name: "Leaderboard", url: "https://ch.4kun.top/leaderboard" },
+  { name: "Health API", url: "https://ch.4kun.top/api/v1/health" },
+];
+
+async function maybeSmokeTest(env, force = false) {
+  if (!force) {
+    const last = await env.STATE.get("last_smoke_at");
+    if (last && Date.now() - Date.parse(last) < 15 * 60 * 1000) return;
+  }
+  await env.STATE.put("last_smoke_at", nowIso());
+  const lines = [`🧪 **Smoke test** · ${etTime()}`, ""];
+  let failed = 0;
+  for (const s of SMOKE_URLS) {
+    try {
+      const res = await fetchWithRetry(s.url, {
+        headers: { "User-Agent": "cloudhub-smoke" },
+      });
+      const ok = res.status < 400;
+      lines.push(`${ok ? "✅" : "❌"} ${s.name} — ${res.status}`);
+      if (!ok) failed++;
+    } catch (e) {
+      lines.push(`❌ ${s.name} — ${String(e).slice(0, 120)}`);
+      failed++;
+    }
+  }
+  lines.push("", failed ? `🚨 ${failed} failure(s)` : "✨ All green");
+  await sendToChannel(env, "tests", lines.join("\n"));
+  if (failed) {
+    await sendAlertDiscord(
+      env,
+      `🚨 **Smoke test failed** — ${failed} check(s) failed. See 🧪・tests.`,
+      GUARD_COMPONENTS,
+    );
+    await sendManager(env, `🚨 Smoke test failed: ${failed} check(s). See 🧪・tests.`);
+  }
+}
+
 async function maybeDailyDigest(env, force = false) {
   const now = new Date();
-  if (!force && now.getUTCHours() !== 8) return;
-  const today = now.toISOString().slice(0, 10);
+  if (!force && etHour(now) < 8) return;
+  const today = etDate(now);
   const last = await env.STATE.get("last_digest_date");
   if (!force && last === today) return;
   await env.STATE.put("last_digest_date", today);
@@ -981,8 +1302,6 @@ async function maybeDailyDigest(env, force = false) {
       ? `📦 **Deploys today:** ${deploy.count}/${deploy.limit}${deploy.count >= 90 ? " ⚠️" : ""}`
       : "📦 **Deploys:** Vercel token not configured.",
     `📋 **Tasks:** ${counts.backlog || 0} backlog · ${counts.in_progress || 0} in progress · ${counts.done || 0} done`,
-    "",
-    `🧠 Manager: ${MANAGER_LINK}`,
   ];
   await sendToChannel(env, "daily", lines.join("\n"));
 }
@@ -1066,7 +1385,7 @@ async function patchOriginal(env, appId, token, text) {
 async function formatStatus(env) {
   const infos = await targetInfos(env);
   const lines = [
-    `📊 **CloudHub Status** · ${new Date().toISOString().slice(11, 16)} UTC`,
+    `📊 **CloudHub Status** · ${etTime()}`,
     "",
   ];
   for (const t of TARGETS) {
@@ -1100,8 +1419,7 @@ async function formatStatus(env) {
   );
   const lastGuard = await env.STATE.get("last_guard_at");
   lines.push(
-    `🛡️ **Guard** · last check ${lastGuard ? lastGuard.slice(11, 16) + " UTC" : "unknown"}`,
-    `🔗 ${MANAGER_LINK}`,
+    `🛡️ **Guard** · last check ${lastGuard ? etTime(new Date(lastGuard)) : "unknown"}`,
   );
   return lines.join("\n");
 }
@@ -1126,7 +1444,7 @@ async function formatDeploy(env) {
   return [
     `🚀 **Vercel** — ${icon} ${d.state}`,
     `🔗 ${url}`,
-    `🕒 ${new Date(d.createdAt).toISOString().slice(0, 16)}Z`,
+    `🕒 ${etDateTime(d.createdAt)}`,
   ].join("\n");
 }
 
@@ -1188,6 +1506,9 @@ async function formatGithub(env) {
     }`,
     `🔀 **Open PRs:** ${pulls.length}`,
   ];
+  if (c && c.commit && c.commit.author && c.commit.author.date) {
+    lines.push(`🕒 ${etDateTime(c.commit.author.date)}`);
+  }
   if (runs[0]) {
     const r = runs[0];
     const icon =
@@ -1287,7 +1608,13 @@ async function handleInteraction(env, interaction) {
       } else if (name === "github") {
         content = await formatGithub(env);
       } else if (name === "tasks") {
-        content = await formatTasks(env);
+        const text = await formatTasks(env);
+        if (text.length <= 1800) {
+          content = text;
+        } else {
+          const n = await sendLong(env, "tasks", text);
+          content = `📋 Task board posted in #tasks (${n} parts).`;
+        }
       } else if (name === "task") {
         const action = optionValue(interaction, "action");
         const title = optionValue(interaction, "title");
@@ -1298,7 +1625,9 @@ async function handleInteraction(env, interaction) {
             priority: optionValue(interaction, "priority") || "P1",
             lane: optionValue(interaction, "lane") || "auto",
           });
-          content = `✅ Added \`${task.id}\` (${task.priority} · ${task.lane}): ${task.title}`;
+          const preview =
+            task.title.length > 180 ? `${task.title.slice(0, 180)}…` : task.title;
+          content = `✅ Added \`${task.id}\` (${task.priority} · ${task.lane}): ${preview}\nUse /task-show id:${task.id} for the full text.`;
         } else if (action === "start" || action === "done") {
           const task = await updateTask(
             env,
@@ -1310,6 +1639,69 @@ async function handleInteraction(env, interaction) {
             : `❌ Task not found: ${title}`;
         } else {
           content = "❓ Unknown task action.";
+        }
+      } else if (name === "task-show") {
+        const needle = optionValue(interaction, "id");
+        const tasks = await getTasks(env);
+        const task = tasks.find(
+          (t) =>
+            t.id === needle ||
+            t.title.toLowerCase().includes(String(needle).toLowerCase()),
+        );
+        if (!task) {
+          content = `❌ Task not found: ${needle}`;
+        } else {
+          const text = `📋 **${task.id}** · ${task.status} · ${task.priority || "P1"} · ${task.lane || "auto"}\n\n${task.title}`;
+          if (text.length <= 1800) {
+            content = text;
+          } else {
+            const n = await sendLong(env, "tasks", text);
+            content = `📋 Task \`${task.id}\` posted in #tasks (${n} parts).`;
+          }
+        }
+      } else if (name === "launch") {
+        const text = await formatLaunch(env);
+        if (text.length <= 1800) {
+          content = text;
+        } else {
+          const n = await sendLong(env, "launch", text);
+          content = `🚀 Launch checklist posted in #launch (${n} parts).`;
+        }
+      } else if (name === "launch-item") {
+        const action = optionValue(interaction, "action");
+        const title = optionValue(interaction, "title");
+        const items = await getLaunch(env);
+        if (action === "add") {
+          const id = crypto.randomUUID().slice(0, 8);
+          items.push({ id, label: title, done: false });
+          await saveLaunch(env, items);
+          content = `✅ Added launch item \`${id}\`: ${title}`;
+        } else {
+          const item = items.find(
+            (i) =>
+              i.id === title ||
+              i.label.toLowerCase().includes(String(title).toLowerCase()),
+          );
+          if (!item) {
+            content = `❌ Launch item not found: ${title}`;
+          } else {
+            item.done = action === "done";
+            await saveLaunch(env, items);
+            content = `${item.done ? "✅ Done" : "⬜ Reopened"}: ${item.label}`;
+          }
+        }
+      } else if (name === "flags") {
+        content = await formatFlags(env);
+      } else if (name === "flag") {
+        const action = optionValue(interaction, "action");
+        const flagName = optionValue(interaction, "name");
+        const flags = await getFlags(env);
+        if (!(flagName in flags)) {
+          content = `❌ Unknown flag: ${flagName}`;
+        } else {
+          flags[flagName] = action === "on";
+          await saveFlags(env, flags);
+          content = `${flags[flagName] ? "🟢 On" : "🔴 Off"}: \`${flagName}\``;
         }
       } else {
         content = "❓ Unknown command.";
@@ -1515,6 +1907,8 @@ async function setupChannels(env) {
     daily: "daily_channel_id",
     system: "system_channel_id",
     audit: "audit_channel_id",
+    launch: "launch_channel_id",
+    tests: "tests_channel_id",
   };
   for (const [key, kvKey] of Object.entries(kv)) {
     const ch = created[key];
@@ -1591,8 +1985,8 @@ async function handleUptimeAlert(request, env) {
   const duration = String(form.get("alertDuration") || "");
   const up = type === "2";
   const text = up
-    ? `✅ **UptimeRobot** — ${monitor} is back **UP**\n🔗 ${url}`
-    : `🚨 **UptimeRobot** — ${monitor} is **DOWN**\n🔗 ${url}\n🧩 ${details}\n⏱️ ${duration}`;
+    ? `✅ **UptimeRobot** — ${monitor} is back **UP**\n🔗 ${url}\n🕒 ${etTime()}`
+    : `🚨 **UptimeRobot** — ${monitor} is **DOWN**\n🔗 ${url}\n🧩 ${details}\n⏱️ ${duration}\n🕒 ${etTime()}`;
   if (up) {
     await sendToChannel(env, "alerts", text, GUARD_COMPONENTS);
   } else {
@@ -1639,6 +2033,33 @@ async function getWatchdogWebhook(env) {
     id: hook.id,
     channel_id: alertsId,
   });
+}
+
+async function addTestsChannel(env) {
+  const categoryId = "1583863911806009425";
+  const res = await fetchWithRetry(
+    `${DISCORD_API}/guilds/${GUILD_ID}/channels`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "🧪・tests",
+        type: 0,
+        parent_id: categoryId,
+        topic: "🧪 Smoke and visual test results",
+      }),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`Create tests ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  }
+  const ch = await res.json();
+  await env.STATE.put("tests_channel_id", ch.id);
+  await env.STATE.put("launch_channel_id", "1583877435093688320");
+  return Response.json({ ok: true, tests: { id: ch.id, name: ch.name } });
 }
 
 async function prettyChannels(env) {
@@ -1742,6 +2163,11 @@ export default {
       console.error("ai check:", e);
     }
     try {
+      await maybeMirrorManager(env);
+    } catch (e) {
+      console.error("mirror:", e);
+    }
+    try {
       await maybeUptimeCheck(env);
     } catch (e) {
       console.error("uptime:", e);
@@ -1750,6 +2176,11 @@ export default {
       await maybeUptimeRobotCheck(env);
     } catch (e) {
       console.error("uptimerobot:", e);
+    }
+    try {
+      await maybeSmokeTest(env);
+    } catch (e) {
+      console.error("smoke:", e);
     }
     try {
       await maybeDailyDigest(env);
@@ -1768,6 +2199,9 @@ export default {
         { ok, heartbeat: hb, age_seconds: age },
         { status: ok ? 200 : 500 },
       );
+    }
+    if (url.pathname === "/flags") {
+      return Response.json(await getFlags(env));
     }
     if (url.pathname === "/discord" && request.method === "POST") {
       return handleDiscordInteraction(request, env, ctx);
@@ -1802,6 +2236,17 @@ export default {
         return new Response(String(e), { status: 500 });
       }
     }
+    if (url.pathname === "/replies-debug") {
+      if (!env.DEBUG_KEY || url.searchParams.get("key") !== env.DEBUG_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      try {
+        return await repliesDebug(env);
+      } catch (e) {
+        return new Response(String(e), { status: 500 });
+      }
+    }
+
     if (url.pathname === "/setup-channels") {
       if (!env.DEBUG_KEY || url.searchParams.get("key") !== env.DEBUG_KEY) {
         return new Response("forbidden", { status: 403 });
@@ -1829,6 +2274,17 @@ export default {
       }
       try {
         return await getWatchdogWebhook(env);
+      } catch (e) {
+        return new Response(String(e), { status: 500 });
+      }
+    }
+
+    if (url.pathname === "/add-tests") {
+      if (!env.DEBUG_KEY || url.searchParams.get("key") !== env.DEBUG_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      try {
+        return await addTestsChannel(env);
       } catch (e) {
         return new Response(String(e), { status: 500 });
       }
@@ -1871,7 +2327,12 @@ export default {
       url.searchParams.get("tasks") === "1" ||
       url.searchParams.get("digest") === "1" ||
       url.searchParams.get("uptime") === "1" ||
-      url.searchParams.get("utr") === "1";
+      url.searchParams.get("utr") === "1" ||
+      url.searchParams.get("smoke") === "1" ||
+      url.searchParams.get("launch") === "1" ||
+      url.searchParams.get("flags") === "1" ||
+      url.searchParams.get("time") === "1" ||
+      url.searchParams.get("mirror") === "1";
     if (
       debugAction &&
       env.DEBUG_KEY &&
@@ -1916,6 +2377,28 @@ export default {
     }
     if (url.searchParams.get("utr") === "1") {
       await maybeUptimeRobotCheck(env, true);
+      return Response.json({ ok: true });
+    }
+    if (url.searchParams.get("smoke") === "1") {
+      await maybeSmokeTest(env, true);
+      return Response.json({ ok: true });
+    }
+    if (url.searchParams.get("launch") === "1") {
+      return new Response(await formatLaunch(env));
+    }
+    if (url.searchParams.get("flags") === "1") {
+      return new Response(await formatFlags(env));
+    }
+    if (url.searchParams.get("time") === "1") {
+      return Response.json({
+        tz: ET_TZ,
+        time: etTime(),
+        date: etDate(),
+        hour: etHour(),
+      });
+    }
+    if (url.searchParams.get("mirror") === "1") {
+      await maybeMirrorManager(env, true);
       return Response.json({ ok: true });
     }
     return new Response("cloudhub-discord-bridge ok");
