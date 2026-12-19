@@ -1089,7 +1089,7 @@ async function maybeRunAiCheck(env, force = false) {
   if (await managerIsRunning(env)) return;
   await sendManager(
     env,
-    "Scheduled AI check. Inspect both chats and act per policy. If the user has been away more than 45 minutes, keep reversible work moving; only wait if truly blocked. Send a Discord update. Do not create new conversations or sandboxes.",
+    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, and /workspace/project/context_brief.md — follow the standing orders exactly. Then inspect both chats and act per policy. Hard rule: extraction must never stop until the entire site (excluding the player/streaming backend) is production-ready; re-task it immediately if idle or errored. Report only on streaming; do not report on extraction. If the user has been away more than 45 minutes, keep reversible work moving; only wait if truly blocked. Send a Discord update. Do not create new conversations or sandboxes.",
   );
   await env.STATE.put("last_ai_check_at", nowIso());
 }
