@@ -239,9 +239,11 @@ function etParts(date = new Date()) {
   );
   let hour = Number(parts.hour);
   if (hour === 24) hour = 0;
+  const hour12 = hour % 12 || 12;
+  const ampm = hour < 12 ? "AM" : "PM";
   return {
     date: `${parts.year}-${parts.month}-${parts.day}`,
-    time: `${String(hour).padStart(2, "0")}:${parts.minute}`,
+    time: `${hour12}:${parts.minute} ${ampm}`,
     label: parts.timeZoneName || "ET",
     hour,
     minute: Number(parts.minute),
@@ -1118,7 +1120,7 @@ async function maybeRunAiCheck(env, force = false) {
   if (await managerIsRunning(env)) return;
   await sendManager(
     env,
-    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, and /workspace/project/context_brief.md — follow the standing orders exactly. Then inspect both chats and act per policy. Hard rule: extraction must never stop until the entire site (excluding the player/streaming backend) is production-ready; re-task it immediately if idle or errored. Report only on streaming; do not report on extraction. If the user has been away more than 45 minutes, keep reversible work moving; only wait if truly blocked. Internal AI check: if you have a user-facing streaming report or a real 'test this' milestone, send it; otherwise reply `[AI-ONLY]` and do not post to Discord. Do not create new conversations or sandboxes.",
+    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, and /workspace/project/context_brief.md — follow the standing orders exactly. Then inspect both chats and act per policy. Hard rule: extraction must never stop until the entire site (excluding the player/streaming backend) is production-ready; re-task it immediately if idle or errored. Report only on streaming; do not report on extraction. Use 12-hour AM/PM ET (EST/EDT) for every human-facing time — never military/24-hour or UTC. If the user has been away more than 45 minutes, keep reversible work moving; only wait if truly blocked. Internal AI check: if you have a user-facing streaming report or a real 'test this' milestone, send it; otherwise reply `[AI-ONLY]` and do not post to Discord. Do not create new conversations or sandboxes.",
   );
   await env.STATE.put("last_ai_check_at", nowIso());
 }
@@ -2378,9 +2380,24 @@ export default {
       const age = hb ? (Date.now() - Date.parse(hb)) / 1000 : null;
       const ok = age !== null && age < 600;
       return Response.json(
-        { ok, heartbeat: hb, age_seconds: age },
+        {
+          ok,
+          heartbeat: hb,
+          heartbeat_et: hb ? etDateTime(hb) : null,
+          age_seconds: age,
+        },
         { status: ok ? 200 : 500 },
       );
+    }
+    if (url.pathname === "/time") {
+      const p = etParts();
+      return Response.json({
+        tz: ET_TZ,
+        time: etTime(),
+        date: etDate(),
+        hour12: p.hour % 12 || 12,
+        ampm: p.hour < 12 ? "AM" : "PM",
+      });
     }
     if (url.pathname === "/flags") {
       return Response.json(await getFlags(env));
@@ -2603,11 +2620,13 @@ export default {
       return new Response(await formatFlags(env));
     }
     if (url.searchParams.get("time") === "1") {
+      const p = etParts();
       return Response.json({
         tz: ET_TZ,
         time: etTime(),
         date: etDate(),
-        hour: etHour(),
+        hour12: p.hour % 12 || 12,
+        ampm: p.hour < 12 ? "AM" : "PM",
       });
     }
     if (url.searchParams.get("mirror") === "1") {
