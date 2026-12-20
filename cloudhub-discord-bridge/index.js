@@ -757,6 +757,20 @@ async function managerIsRunning(env) {
   return (items[0] || {}).execution_status === "running";
 }
 
+async function ensureManagerSandbox(env) {
+  try {
+    const data = await oh(env, "GET", `/api/v1/app-conversations?ids=${MANAGER_ID}`);
+    const items = Array.isArray(data) ? data : data.items || [];
+    const info = items[0] || {};
+    if (String(info.sandbox_status || "").toUpperCase() === "PAUSED") {
+      await oh(env, "POST", `/api/v1/sandboxes/${MANAGER_ID}/resume`, {});
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  } catch (e) {
+    console.error("manager wake:", e);
+  }
+}
+
 async function targetInfos(env) {
   const query = TARGETS.map((t) => `ids=${t.id}`).join("&");
   const data = await oh(env, "GET", `/api/v1/app-conversations?${query}`);
@@ -1135,6 +1149,7 @@ async function maybeRunAiCheck(env, force = false) {
     if (last && Date.now() - Date.parse(last) < AI_INTERVAL_MS) return;
   }
   if (await managerIsRunning(env)) return;
+  await ensureManagerSandbox(env);
   const asleep = (await env.STATE.get("user_sleep")) === "1";
   const sleepLine = asleep
     ? " USER IS ASLEEP (explicit /sleep): keep both worker chats alive and working; only use silent /escalate for important help; no Discord unless a critical/test-ready milestone. Do not infer sleep from time."
