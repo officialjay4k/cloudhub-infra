@@ -2778,6 +2778,7 @@ export default {
       url.searchParams.get("run") === "1" ||
       url.searchParams.get("guard") === "1" ||
       url.searchParams.get("ai") === "1" ||
+      url.searchParams.get("investigator") === "1" ||
       url.searchParams.get("quota") === "1" ||
       url.searchParams.get("deploy") === "1" ||
       url.searchParams.get("cost") === "1" ||
@@ -2807,6 +2808,10 @@ export default {
     }
     if (url.searchParams.get("ai") === "1") {
       await maybeRunAiCheck(env, true);
+      return Response.json({ ok: true });
+    }
+    if (url.searchParams.get("investigator") === "1") {
+      await maybeRunInvestigatorCheck(env, true);
       return Response.json({ ok: true });
     }
     if (url.searchParams.get("quota") === "1") {
