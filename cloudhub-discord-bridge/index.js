@@ -761,7 +761,8 @@ async function ensureSandboxAwake(env, id) {
     const items = Array.isArray(data) ? data : data.items || [];
     const info = items[0] || {};
     if (String(info.sandbox_status || "").toUpperCase() === "PAUSED") {
-      await oh(env, "POST", `/api/v1/sandboxes/${id}/resume`, {});
+      const sandboxId = info.sandbox_id || id;
+      await oh(env, "POST", `/api/v1/sandboxes/${sandboxId}/resume`, {});
       await new Promise((r) => setTimeout(r, 2000));
     }
   } catch (e) {
