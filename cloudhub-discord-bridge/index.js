@@ -3152,7 +3152,10 @@ export default {
     }
     if (url.pathname === "/board") {
       return new Response(BOARD_HTML, {
-        headers: { "Content-Type": "text/html; charset=utf-8" },
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
       });
     }
     const boardKey =
@@ -3487,6 +3490,14 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
 <script>
 (function(){
   'use strict';
+  window.onerror = function(msg, src, line, col){
+    var el = document.getElementById('liveText');
+    if (el) el.textContent = 'JS error: ' + msg + ' @' + line + ':' + col;
+  };
+  window.addEventListener('unhandledrejection', function(e){
+    var el = document.getElementById('liveText');
+    if (el) el.textContent = 'JS error: ' + (e.reason && e.reason.message ? e.reason.message : e.reason);
+  });
   var KEY_STORE = 'cloudhub_board_key';
   var params = new URLSearchParams(location.search);
   var state = { key: params.get('key') || localStorage.getItem(KEY_STORE) || '', data: null, dragging: false, filters: { lane: 'all', priority: 'all', source: 'all', q: '' } };
@@ -3514,7 +3525,8 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   }
 
   function load(){
-    return api('/api/board').then(function(d){ state.data = d; render(); }).catch(function(e){ toast(e.message); });
+    var live = $('liveText'); if (live) live.textContent = 'loading…';
+    return api('/api/board').then(function(d){ state.data = d; render(); }).catch(function(e){ toast(e.message); if (live) live.textContent = 'load error: ' + e.message; });
   }
 
   function renderStats(){
