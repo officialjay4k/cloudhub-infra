@@ -1120,7 +1120,7 @@ async function maybeRunAiCheck(env, force = false) {
   if (await managerIsRunning(env)) return;
   await sendManager(
     env,
-    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, and /workspace/project/context_brief.md — follow the standing orders exactly. Then inspect both chats and act per policy. Hard rule: extraction must never stop until the entire site (excluding the player/streaming backend) is production-ready; re-task it immediately if idle or errored. Report only on streaming; do not report on extraction. Use 12-hour AM/PM ET (EST/EDT) for every human-facing time — never military/24-hour or UTC. If the user has been away more than 45 minutes, keep reversible work moving; only wait if truly blocked. Internal AI check: if you have a user-facing streaming report or a real 'test this' milestone, send it via `/notify` to `channel:'manager'`; otherwise reply `[AI-ONLY]` and do not post to Discord. Do not create new conversations or sandboxes.",
+    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, /workspace/project/context_brief.md, and /workspace/project/OVERNIGHT_QUEUE.md. Then: (1) GET /tasks; pick the highest-priority backlog item (P0 > P1 > P2, user tasks first, respect lane); push the next item to extraction and mark it in_progress with POST /tasks {\"action\":\"start\",\"title\":\"<id>\"}; when extraction finishes, mark it done with {\"action\":\"done\",\"title\":\"<id>\"} and push the next — extraction must never idle overnight; (2) inspect streaming and report only on streaming/test-ready; (3) you have unlimited co-overseer access: POST /escalate with silent:true for important help/questions while the user is asleep; continue reversible work while waiting; (4) hard-save the queue/specs to OVERNIGHT_QUEUE.md, manager_state.json, context_brief.md, STANDING_ORDER.md. Use 12-hour AM/PM ET. Do not create new conversations or sandboxes. Internal AI check: no Discord post unless a user-facing streaming report or real test milestone.",
   );
   await env.STATE.put("last_ai_check_at", nowIso());
 }
@@ -2133,18 +2133,7 @@ async function createEscalation(request, env) {
     ? body.urgency
     : "soon";
   const context = String(body.context || "").slice(0, 4000);
-
-  const now = Date.now();
-  const rate = (await kvGet(env, "escalation_rate", [])) || [];
-  const recent = rate.filter((t) => now - Date.parse(t) < 60 * 60 * 1000);
-  if (recent.length >= 3) {
-    return Response.json(
-      { ok: false, error: "rate limit: max 3 escalations per hour" },
-      { status: 429 },
-    );
-  }
-  recent.push(nowIso());
-  await kvPut(env, "escalation_rate", recent);
+  const silent = body.silent === true;
 
   const id = crypto.randomUUID().slice(0, 8);
   const esc = {
@@ -2152,24 +2141,27 @@ async function createEscalation(request, env) {
     question: question.slice(0, 4000),
     context,
     urgency,
+    silent,
     status: "open",
     created_at: nowIso(),
     answer: null,
   };
   await kvPut(env, `escalation:${id}`, esc);
 
-  const text =
-    `🛰️ **Manager escalation** \`${id}\` · ${urgency}\n` +
-    `❓ **Question:** ${esc.question}\n` +
-    (context ? `🧩 **Context:** ${context}\n` : "") +
-    `👉 Answer with \`/answer id:${id} text:<...>\` or reply in #decisions.`;
-  let prefix = "";
-  if (urgency === "blocked") {
-    const roleId = await env.STATE.get("alert_role_id");
-    if (roleId) prefix = `<@&${roleId}> `;
+  if (!silent) {
+    const text =
+      `🛰️ **Manager escalation** \`${id}\` · ${urgency}\n` +
+      `❓ **Question:** ${esc.question}\n` +
+      (context ? `🧩 **Context:** ${context}\n` : "") +
+      `👉 Answer with \`/answer id:${id} text:<...>\` or reply in #decisions.`;
+    let prefix = "";
+    if (urgency === "blocked") {
+      const roleId = await env.STATE.get("alert_role_id");
+      if (roleId) prefix = `<@&${roleId}> `;
+    }
+    await sendToChannel(env, "decisions", (prefix + text).slice(0, 1800));
   }
-  await sendToChannel(env, "decisions", (prefix + text).slice(0, 1800));
-  return Response.json({ ok: true, id, escalation: esc });
+  return Response.json({ ok: true, id, silent, escalation: esc });
 }
 
 async function answerEscalation(env, id, answer, source = "overseer") {
