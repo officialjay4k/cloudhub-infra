@@ -9,6 +9,7 @@
 const DISCORD_API = "https://discord.com/api/v10";
 const OPENHANDS_API = "https://app.all-hands.dev";
 const MANAGER_ID = "1160c9e5b0fa4e7daa05e954ef7b72dd";
+const INVESTIGATOR_ID = "8647e6c51a364025bda7f0a7e4777555";
 const TARGETS = [
   {
     id: "f9a06c3c45114d6aba75da5168376877",
@@ -23,6 +24,7 @@ const TARGETS = [
 ];
 const GUARD_INTERVAL_MS = 5 * 60 * 1000;
 const AI_INTERVAL_MS = 15 * 60 * 1000;
+const INVESTIGATOR_INTERVAL_MS = 45 * 60 * 1000;
 const STUCK_MINUTES = 20;
 const ALERT_COOLDOWN_MS = 30 * 60 * 1000;
 const COMPLETION_WORDS = [
@@ -49,6 +51,7 @@ const CHANNEL_DEFS = [
   { key: "audit", name: "🗂️・audit", topic: "🗂️ Commands and decisions log" },
   { key: "launch", name: "🚀・launch", topic: "🚀 Launch checklist and go/no-go" },
   { key: "tests", name: "🧪・tests", topic: "🧪 Smoke and visual test results" },
+  { key: "investigator", name: "🛰️・investigator", topic: "🛰️ v1 vs v2 parity findings" },
 ];
 const CHAT_CHOICES = [
   { name: "Streaming", value: "streaming" },
@@ -712,6 +715,7 @@ async function channelIdFor(env, key) {
     audit: "audit_channel_id",
     launch: "launch_channel_id",
     tests: "tests_channel_id",
+    investigator: "investigator_channel_id",
   };
   const kvKey = map[key];
   if (!kvKey) return env.CHANNEL_ID;
@@ -739,16 +743,34 @@ async function audit(env, text) {
   }
 }
 
-async function sendManager(env, text) {
+async function sendConversation(env, id, text) {
   if (env.DRY_RUN) {
-    console.log("[DRY RUN] Manager:\n" + text);
+    console.log(`[DRY RUN] ${id}:\n` + text);
     return;
   }
-  await oh(env, "POST", `/api/v1/app-conversations/${MANAGER_ID}/send-message`, {
+  await oh(env, "POST", `/api/v1/app-conversations/${id}/send-message`, {
     role: "user",
     content: [{ type: "text", text }],
     run: true,
   });
+}
+
+async function ensureSandboxAwake(env, id) {
+  try {
+    const data = await oh(env, "GET", `/api/v1/app-conversations?ids=${id}`);
+    const items = Array.isArray(data) ? data : data.items || [];
+    const info = items[0] || {};
+    if (String(info.sandbox_status || "").toUpperCase() === "PAUSED") {
+      await oh(env, "POST", `/api/v1/sandboxes/${id}/resume`, {});
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  } catch (e) {
+    console.error("sandbox wake:", e);
+  }
+}
+
+async function sendManager(env, text) {
+  await sendConversation(env, MANAGER_ID, text);
 }
 
 async function managerIsRunning(env) {
@@ -758,17 +780,7 @@ async function managerIsRunning(env) {
 }
 
 async function ensureManagerSandbox(env) {
-  try {
-    const data = await oh(env, "GET", `/api/v1/app-conversations?ids=${MANAGER_ID}`);
-    const items = Array.isArray(data) ? data : data.items || [];
-    const info = items[0] || {};
-    if (String(info.sandbox_status || "").toUpperCase() === "PAUSED") {
-      await oh(env, "POST", `/api/v1/sandboxes/${MANAGER_ID}/resume`, {});
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-  } catch (e) {
-    console.error("manager wake:", e);
-  }
+  await ensureSandboxAwake(env, MANAGER_ID);
 }
 
 async function targetInfos(env) {
@@ -1143,6 +1155,147 @@ async function runGuard(env, force = false) {
   await env.STATE.delete("guard_lock");
 }
 
+function normalizeFinding(raw) {
+  const f = raw && typeof raw === "object" ? raw : {};
+  const page = String(f.page || "").slice(0, 200);
+  const viewport = String(f.viewport || "").slice(0, 40);
+  const state = String(f.state || "").slice(0, 80);
+  const title = String(f.title || "").trim().slice(0, 300);
+  const evidence = Array.isArray(f.evidence)
+    ? f.evidence.map((x) => String(x).slice(0, 500)).slice(0, 10)
+    : f.evidence
+      ? [String(f.evidence).slice(0, 500)]
+      : [];
+  return {
+    finding_key: String(f.finding_key || `${page}|${viewport}|${state}|${title}`).trim().slice(0, 300),
+    run_id: String(f.run_id || "").slice(0, 80),
+    page,
+    viewport,
+    state,
+    theme: String(f.theme || "").slice(0, 40),
+    severity: ["P0", "P1", "P2"].includes(f.severity) ? f.severity : "P2",
+    lane: ["streaming", "extraction", "manager"].includes(f.lane) ? f.lane : "extraction",
+    classification: String(f.classification || "unknown").slice(0, 40),
+    title,
+    expected_v1: String(f.expected_v1 || "").slice(0, 1200),
+    actual_v2: String(f.actual_v2 || "").slice(0, 1200),
+    evidence,
+    repro: String(f.repro || "").slice(0, 1200),
+    suggested_fix: String(f.suggested_fix || "").slice(0, 1200),
+  };
+}
+
+function formatFinding(f) {
+  return [
+    `🔎 **${f.severity} · ${f.lane}** — ${f.title}`,
+    `📄 ${f.page || "?"} · ${f.viewport || "?"} · ${f.state || "?"}${f.theme ? ` · ${f.theme}` : ""}`,
+    `🧬 ${f.classification}${f.run_id ? ` · run ${f.run_id}` : ""}`,
+    f.expected_v1 ? `✅ v1: ${f.expected_v1}` : "",
+    f.actual_v2 ? `❌ v2: ${f.actual_v2}` : "",
+    f.repro ? `🔁 ${f.repro}` : "",
+    f.evidence?.length ? `📸 ${f.evidence.slice(0, 3).map((x) => `• ${x}`).join("\n")}` : "",
+    f.suggested_fix ? `🛠️ ${f.suggested_fix}` : "",
+    `🆔 ${f.finding_key}`,
+  ]
+    .filter(Boolean)
+    .join("\n")
+    .slice(0, 1800);
+}
+
+async function listFindings(env, status = "open", limit = 100) {
+  const list = await env.STATE.list({ prefix: "finding:" });
+  const out = [];
+  for (const k of list.keys || []) {
+    const f = await kvGet(env, k.name, null);
+    if (f && (!status || f.status === status)) out.push(f);
+  }
+  out.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+  return out.slice(0, limit);
+}
+
+async function handleFindingsPost(request, env) {
+  const body = await request.json();
+  const arr = Array.isArray(body.findings) ? body.findings : [body];
+  if (!arr.length) return Response.json({ ok: false, error: "no findings" }, { status: 400 });
+  if (arr.length > 50) {
+    return Response.json({ ok: false, error: "max 50 findings per batch" }, { status: 400 });
+  }
+  const stored = [];
+  for (const raw of arr) {
+    const f = normalizeFinding(raw);
+    if (!f.finding_key || !f.title) continue;
+    const key = `finding:${f.finding_key}`;
+    const existing = await kvGet(env, key, null);
+    if (existing) {
+      existing.last_seen_at = nowIso();
+      existing.count = (existing.count || 1) + 1;
+      existing.severity = f.severity;
+      existing.lane = f.lane;
+      if (existing.status === "done") existing.status = "open";
+      await kvPut(env, key, existing);
+      stored.push(existing.finding_key);
+    } else {
+      const rec = { ...f, status: "open", created_at: nowIso(), last_seen_at: nowIso(), count: 1 };
+      await kvPut(env, key, rec);
+      stored.push(rec.finding_key);
+      await sendToChannel(env, "investigator", formatFinding(rec));
+    }
+  }
+  return Response.json({ ok: true, stored });
+}
+
+async function handleFindingsGet(env, status) {
+  const findings = await listFindings(env, status || "open", 100);
+  return Response.json({ ok: true, count: findings.length, findings });
+}
+
+async function handleFindingsAck(request, env) {
+  const body = await request.json();
+  const keys = Array.isArray(body.keys) ? body.keys : body.finding_key ? [body.finding_key] : [];
+  const status = ["open", "ack", "done"].includes(body.status) ? body.status : "ack";
+  let updated = 0;
+  for (const key of keys) {
+    const kvKey = `finding:${String(key).slice(0, 300)}`;
+    const f = await kvGet(env, kvKey, null);
+    if (!f) continue;
+    f.status = status;
+    f.updated_at = nowIso();
+    if (body.task_id) f.task_id = String(body.task_id).slice(0, 80);
+    await kvPut(env, kvKey, f);
+    updated++;
+  }
+  return Response.json({ ok: true, updated });
+}
+
+async function maybeRunInvestigatorCheck(env, force = false) {
+  if (!force) {
+    const last = await env.STATE.get("last_investigator_check_at");
+    if (last && Date.now() - Date.parse(last) < INVESTIGATOR_INTERVAL_MS) return;
+  }
+  try {
+    const data = await oh(env, "GET", `/api/v1/app-conversations?ids=${INVESTIGATOR_ID}`);
+    const info = (Array.isArray(data) ? data : data.items || [])[0] || {};
+    if (info.execution_status === "running") return;
+    await ensureSandboxAwake(env, INVESTIGATOR_ID);
+    await sendConversation(
+      env,
+      INVESTIGATOR_ID,
+      "Investigator batch — compare v1 https://reanime.cz vs v2 https://ch.4kun.top.\n\n" +
+        "Pages: /home, /, /search, /schedule, /community, /anime/:slug, /watch, /leaderboard, /settings, /profile, /notifications.\n" +
+        "Viewports: 390, 768, 1440.\n" +
+        "States: logged-out, logged-in, empty, populated, loading, error; dark and xmas.\n" +
+        "Classify each finding: parity-bug, regression, intentional, improvement, unknown.\n" +
+        "Write the report to investigation/reports/YYYY-MM-DD-HHMM.md.\n" +
+        "POST structured findings to /findings with X-Investigator-Key (batch up to 50).\n" +
+        "Read-only: no code changes, no v1 writes, test account only + cleanup, no Vercel.\n" +
+        "If there are no new findings, say so.",
+    );
+    await env.STATE.put("last_investigator_check_at", nowIso());
+  } catch (e) {
+    console.error("investigator check:", e);
+  }
+}
+
 async function maybeRunAiCheck(env, force = false) {
   if (!force) {
     const last = await env.STATE.get("last_ai_check_at");
@@ -1155,7 +1308,7 @@ async function maybeRunAiCheck(env, force = false) {
     ? " USER IS ASLEEP (explicit /sleep): keep both worker chats alive and working; only use silent /escalate for important help; no Discord unless a critical/test-ready milestone. Do not infer sleep from time."
     : " User is awake; normal reporting.";
   const base =
-    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, /workspace/project/context_brief.md, and /workspace/project/OVERNIGHT_QUEUE.md. Then: (1) GET /tasks; pick the highest-priority backlog item (P0 > P1 > P2, user tasks first, respect lane); push the next item to extraction and mark it in_progress with POST /tasks {\"action\":\"start\",\"title\":\"<id>\"}; when extraction finishes, mark it done with {\"action\":\"done\",\"title\":\"<id>\"} and push the next — extraction must never idle overnight; (2) inspect streaming and report only on streaming/test-ready; (3) you have unlimited co-overseer access: POST /escalate with silent:true for important help/questions while the user is asleep; continue reversible work while waiting; (4) hard-save the queue/specs to OVERNIGHT_QUEUE.md, manager_state.json, context_brief.md, STANDING_ORDER.md. Use 12-hour AM/PM ET. At 8:00 AM ET, send the daily brief to ☀️・daily: overnight progress, queue, blockers, and today's plan; do not skip. Do not create new conversations or sandboxes. Internal AI check: no Discord post unless a user-facing streaming report or real test milestone.";
+    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, /workspace/project/context_brief.md, and /workspace/project/OVERNIGHT_QUEUE.md. Then: (1) GET /tasks; pick the highest-priority backlog item (P0 > P1 > P2, user tasks first, respect lane); push the next item to extraction and mark it in_progress with POST /tasks {\"action\":\"start\",\"title\":\"<id>\"}; when extraction finishes, mark it done with {\"action\":\"done\",\"title\":\"<id>\"} and push the next — extraction must never idle overnight. Also GET /findings with X-Manager-Key; triage open findings: dedupe by finding_key, create tasks with source investigator/lane/priority, then POST /findings/ack. (2) inspect streaming and report only on streaming/test-ready; (3) you have unlimited co-overseer access: POST /escalate with silent:true for important help/questions while the user is asleep; continue reversible work while waiting; (4) hard-save the queue/specs to OVERNIGHT_QUEUE.md, manager_state.json, context_brief.md, STANDING_ORDER.md. Use 12-hour AM/PM ET. At 8:00 AM ET, send the daily brief to ☀️・daily: overnight progress, queue, blockers, and today's plan; do not skip. Do not create new conversations or sandboxes. Internal AI check: no Discord post unless a user-facing streaming report or real test milestone.";
   await sendManager(env, base + sleepLine);
   await env.STATE.put("last_ai_check_at", nowIso());
 }
@@ -1324,6 +1477,11 @@ async function maybeDailyDigest(env, force = false) {
     .slice(0, 6)
     .map((t) => `• ${t.id} ${t.priority || "P?"} ${String(t.title || "").slice(0, 90)}`)
     .join("\n");
+  const openFindings = await listFindings(env, "open", 100);
+  const topFindings = openFindings.slice(0, 5);
+  const findingLines = topFindings
+    .map((f) => `• ${f.severity} ${f.lane} — ${f.title} (${f.finding_key})`)
+    .join("\n");
   const lines = [
     `☀️ **Good morning — CloudHub daily brief** · ${today}`,
     "",
@@ -1333,6 +1491,7 @@ async function maybeDailyDigest(env, force = false) {
       ? `📦 **Deploys today:** ${deploy.count}/${deploy.limit}${deploy.count >= 90 ? " ⚠️" : ""}`
       : "📦 **Deploys:** Vercel token not configured.",
     `📋 **Tasks:** ${counts.backlog || 0} backlog · ${counts.in_progress || 0} in progress · ${counts.done || 0} done`,
+    `🔎 **Findings:** ${openFindings.length} open`,
     inProgress ? `🔥 **In progress:**\n${inProgress}` : "",
     nextUp ? `⏭️ **Next up:**\n${nextUp}` : "",
   ].filter(Boolean);
@@ -1342,7 +1501,7 @@ async function maybeDailyDigest(env, force = false) {
   const second = await sendToChannel(
     env,
     "daily",
-    `${github}\n\n${quota}\n\n📨 Detailed per-conversation error/fix/push report follows from the manager.`,
+    `${github}\n\n${quota}\n\n${findingLines ? `🔎 **Open findings (top ${topFindings.length}):**\n${findingLines}\n\n` : ""}📨 Detailed per-conversation error/fix/push report follows from the manager.`,
   );
   if (first && second) await env.STATE.put("last_digest_date", today);
 }
@@ -1458,6 +1617,26 @@ async function formatStatus(env) {
     `↳ ${mi.execution_status ?? "unknown"} · last: ${msnippet}`,
     "",
   );
+  try {
+    const idata = await oh(env, "GET", `/api/v1/app-conversations?ids=${INVESTIGATOR_ID}`);
+    const ii = (Array.isArray(idata) ? idata : idata.items || [])[0] || {};
+    const ievents = await recentEvents(env, INVESTIGATOR_ID, 5);
+    const ia = latestAssistant(ievents);
+    const isnippet = ia
+      ? eventText(ia).replace(/\n/g, " ").slice(0, 120)
+      : "no recent investigator message";
+    const iicon = statusEmoji(ii.execution_status ?? null, ii.sandbox_status ?? "unknown");
+    const openFindings = await listFindings(env, "open", 100);
+    lines.push(
+      `${iicon} **🔎 Investigator**`,
+      `↳ ${ii.execution_status ?? "unknown"} · ${ii.sandbox_status ?? "unknown"} · last event ${ageText(parseTs(ievents[0]?.timestamp))}`,
+      `↳ ${isnippet}`,
+      `↳ Open findings: ${openFindings.length}`,
+      "",
+    );
+  } catch (e) {
+    lines.push(`🔎 **Investigator** — unavailable (${String(e).slice(0, 80)})`, "");
+  }
   const lastGuard = await env.STATE.get("last_guard_at");
   lines.push(
     `🛡️ **Guard** · last check ${lastGuard ? etTime(new Date(lastGuard)) : "unknown"}`,
@@ -1490,12 +1669,13 @@ async function formatDeploy(env) {
 }
 
 async function formatCost(env) {
-  const ids = [MANAGER_ID, ...TARGETS.map((t) => t.id)];
+  const ids = [MANAGER_ID, INVESTIGATOR_ID, ...TARGETS.map((t) => t.id)];
   const query = ids.map((id) => `ids=${id}`).join("&");
   const data = await oh(env, "GET", `/api/v1/app-conversations?${query}`);
   const items = Array.isArray(data) ? data : data.items || [];
   const rows = [
     { id: MANAGER_ID, title: "🧠 Manager" },
+    { id: INVESTIGATOR_ID, title: "🔎 Investigator" },
     ...TARGETS.map((t) => ({
       id: t.id,
       title: t.lane === "streaming" ? "🎬 Streaming" : "🧪 Extraction",
@@ -2007,6 +2187,7 @@ async function setupChannels(env) {
     audit: "audit_channel_id",
     launch: "launch_channel_id",
     tests: "tests_channel_id",
+    investigator: "investigator_channel_id",
   };
   for (const [key, kvKey] of Object.entries(kv)) {
     const ch = created[key];
@@ -2377,6 +2558,11 @@ export default {
       console.error("ai check:", e);
     }
     try {
+      await maybeRunInvestigatorCheck(env);
+    } catch (e) {
+      console.error("investigator check:", e);
+    }
+    try {
       await maybeUptimeCheck(env);
     } catch (e) {
       console.error("uptime:", e);
@@ -2569,6 +2755,23 @@ export default {
     if (url.pathname === "/supabase-audit" && request.method === "POST") {
       if (!isManager) return new Response("forbidden", { status: 403 });
       return handleSupabaseAudit(request, env);
+    }
+    const investigatorKey =
+      request.headers.get("X-Investigator-Key") || url.searchParams.get("key");
+    const isInvestigator = !!(
+      env.INVESTIGATOR_KEY && investigatorKey === env.INVESTIGATOR_KEY
+    );
+    if (url.pathname === "/findings" && request.method === "POST") {
+      if (!isInvestigator) return new Response("forbidden", { status: 403 });
+      return handleFindingsPost(request, env);
+    }
+    if (url.pathname === "/findings" && request.method === "GET") {
+      if (!isManager) return new Response("forbidden", { status: 403 });
+      return handleFindingsGet(env, url.searchParams.get("status"));
+    }
+    if (url.pathname === "/findings/ack" && request.method === "POST") {
+      if (!isManager) return new Response("forbidden", { status: 403 });
+      return handleFindingsAck(request, env);
     }
 
     const debugAction =
