@@ -1120,56 +1120,9 @@ async function maybeRunAiCheck(env, force = false) {
   if (await managerIsRunning(env)) return;
   await sendManager(
     env,
-    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, and /workspace/project/context_brief.md — follow the standing orders exactly. Then inspect both chats and act per policy. Hard rule: extraction must never stop until the entire site (excluding the player/streaming backend) is production-ready; re-task it immediately if idle or errored. Report only on streaming; do not report on extraction. Use 12-hour AM/PM ET (EST/EDT) for every human-facing time — never military/24-hour or UTC. If the user has been away more than 45 minutes, keep reversible work moving; only wait if truly blocked. Internal AI check: if you have a user-facing streaming report or a real 'test this' milestone, send it; otherwise reply `[AI-ONLY]` and do not post to Discord. Do not create new conversations or sandboxes.",
+    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, and /workspace/project/context_brief.md — follow the standing orders exactly. Then inspect both chats and act per policy. Hard rule: extraction must never stop until the entire site (excluding the player/streaming backend) is production-ready; re-task it immediately if idle or errored. Report only on streaming; do not report on extraction. Use 12-hour AM/PM ET (EST/EDT) for every human-facing time — never military/24-hour or UTC. If the user has been away more than 45 minutes, keep reversible work moving; only wait if truly blocked. Internal AI check: if you have a user-facing streaming report or a real 'test this' milestone, send it via `/notify` to `channel:'manager'`; otherwise reply `[AI-ONLY]` and do not post to Discord. Do not create new conversations or sandboxes.",
   );
   await env.STATE.put("last_ai_check_at", nowIso());
-}
-
-async function maybeMirrorManager(env, force = false) {
-  if (!force) {
-    const last = await env.STATE.get("last_mirror_check_at");
-    if (last && Date.now() - Date.parse(last) < 60 * 1000) return;
-  }
-  await env.STATE.put("last_mirror_check_at", nowIso());
-
-  const data = await oh(
-    env,
-    "GET",
-    `/api/v1/conversation/${MANAGER_ID}/events/search?kind__eq=MessageEvent&limit=5&sort_order=TIMESTAMP_DESC`,
-  );
-  const events = (data.items || []).filter((e) => e.source === "agent");
-  if (!events.length) return;
-
-  const lastId = await env.STATE.get("last_mirrored_manager_event_id");
-  let newEvents;
-  if (!lastId) {
-    newEvents = [events[0]];
-  } else {
-    const idx = events.findIndex((e) => e.id === lastId);
-    newEvents = idx === -1 ? events.slice(0, 3) : events.slice(0, idx);
-  }
-  newEvents = newEvents.reverse();
-
-  const recent =
-    (await discordGet(env, `/channels/${env.CHANNEL_ID}/messages?limit=10`)) ||
-    [];
-  const recentTexts = recent.map((m) =>
-    String(m.content || "").replace(/\s+/g, " "),
-  );
-
-  let allOk = true;
-  for (const e of newEvents) {
-    const text = eventText(e);
-    if (!text || text.length < 10) continue;
-    if (text.trimStart().toLowerCase().startsWith("[ai-only]")) continue;
-    const probe = text.replace(/\s+/g, " ").slice(0, 80);
-    if (recentTexts.some((t) => t.includes(probe))) continue;
-    const ok = await sendToChannel(env, "manager", text.slice(0, 1800));
-    if (!ok) allOk = false;
-  }
-  if (allOk) {
-    await env.STATE.put("last_mirrored_manager_event_id", events[0].id);
-  }
 }
 
 async function maybeUptimeCheck(env, force = false) {
@@ -2347,11 +2300,6 @@ export default {
       console.error("ai check:", e);
     }
     try {
-      await maybeMirrorManager(env);
-    } catch (e) {
-      console.error("mirror:", e);
-    }
-    try {
       await maybeUptimeCheck(env);
     } catch (e) {
       console.error("uptime:", e);
@@ -2561,8 +2509,7 @@ export default {
       url.searchParams.get("smoke") === "1" ||
       url.searchParams.get("launch") === "1" ||
       url.searchParams.get("flags") === "1" ||
-      url.searchParams.get("time") === "1" ||
-      url.searchParams.get("mirror") === "1";
+      url.searchParams.get("time") === "1";
     if (
       debugAction &&
       env.DEBUG_KEY &&
@@ -2628,10 +2575,6 @@ export default {
         hour12: p.hour % 12 || 12,
         ampm: p.hour < 12 ? "AM" : "PM",
       });
-    }
-    if (url.searchParams.get("mirror") === "1") {
-      await maybeMirrorManager(env, true);
-      return Response.json({ ok: true });
     }
     return new Response("cloudhub-discord-bridge ok");
   },
