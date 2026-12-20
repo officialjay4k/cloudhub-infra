@@ -776,7 +776,11 @@ async function sendManager(env, text) {
 async function managerIsRunning(env) {
   const data = await oh(env, "GET", `/api/v1/app-conversations?ids=${MANAGER_ID}`);
   const items = Array.isArray(data) ? data : data.items || [];
-  return (items[0] || {}).execution_status === "running";
+  const info = items[0] || {};
+  return (
+    info.execution_status === "running" &&
+    String(info.sandbox_status || "").toUpperCase() !== "PAUSED"
+  );
 }
 
 async function ensureManagerSandbox(env) {
@@ -1275,8 +1279,12 @@ async function maybeRunInvestigatorCheck(env, force = false) {
   try {
     const data = await oh(env, "GET", `/api/v1/app-conversations?ids=${INVESTIGATOR_ID}`);
     const info = (Array.isArray(data) ? data : data.items || [])[0] || {};
-    if (info.execution_status === "running") return;
-    await ensureSandboxAwake(env, INVESTIGATOR_ID);
+    const sandbox = String(info.sandbox_status || "").toUpperCase();
+    if (sandbox === "PAUSED") {
+      await ensureSandboxAwake(env, INVESTIGATOR_ID);
+    } else if (info.execution_status === "running") {
+      return;
+    }
     await sendConversation(
       env,
       INVESTIGATOR_ID,
