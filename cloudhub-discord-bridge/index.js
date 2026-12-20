@@ -395,12 +395,143 @@ async function kvPut(env, key, value) {
   await env.STATE.put(key, JSON.stringify(value));
 }
 
+let controlDbReady = false;
+
+async function ensureControlDb(env) {
+  if (!env.CONTROL_DB) return false;
+  if (controlDbReady) return true;
+  await env.CONTROL_DB.batch([
+    env.CONTROL_DB.prepare(
+      "CREATE TABLE IF NOT EXISTS control_tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    ),
+    env.CONTROL_DB.prepare(
+      "CREATE TABLE IF NOT EXISTS control_findings (finding_key TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    ),
+    env.CONTROL_DB.prepare(
+      "CREATE TABLE IF NOT EXISTS control_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    ),
+  ]);
+  const seeded = await env.CONTROL_DB.prepare(
+    "SELECT value FROM control_meta WHERE key = 'seeded'",
+  ).first();
+  if (!seeded) {
+    const kvTasks = (await kvGet(env, "tasks", [])) || [];
+    const kvFindings = [];
+    const list = await env.STATE.list({ prefix: "finding:" });
+    for (const k of list.keys || []) {
+      const f = await kvGet(env, k.name, null);
+      if (f) kvFindings.push(f);
+    }
+    const stmts = [];
+    for (const t of kvTasks) {
+      stmts.push(
+        env.CONTROL_DB.prepare(
+          "INSERT OR REPLACE INTO control_tasks (id,data,updated_at) VALUES (?,?,?)",
+        ).bind(t.id, JSON.stringify(t), t.updated_at || nowIso()),
+      );
+    }
+    for (const f of kvFindings) {
+      stmts.push(
+        env.CONTROL_DB.prepare(
+          "INSERT OR REPLACE INTO control_findings (finding_key,data,updated_at) VALUES (?,?,?)",
+        ).bind(
+          f.finding_key,
+          JSON.stringify(f),
+          f.updated_at || f.last_seen_at || nowIso(),
+        ),
+      );
+    }
+    stmts.push(
+      env.CONTROL_DB.prepare(
+        "INSERT OR REPLACE INTO control_meta (key,value) VALUES ('seeded','1')",
+      ),
+      env.CONTROL_DB.prepare(
+        "INSERT OR REPLACE INTO control_meta (key,value) VALUES ('rev','1')",
+      ),
+    );
+    await env.CONTROL_DB.batch(stmts);
+  }
+  controlDbReady = true;
+  return true;
+}
+
 async function getTasks(env) {
+  if (env.CONTROL_DB) {
+    await ensureControlDb(env);
+    const res = await env.CONTROL_DB.prepare(
+      "SELECT data FROM control_tasks ORDER BY updated_at ASC",
+    ).all();
+    return (res.results || []).map((r) => JSON.parse(r.data));
+  }
   return (await kvGet(env, "tasks", [])) || [];
 }
 
+async function bumpBoardRev(env) {
+  if (env.CONTROL_DB) {
+    await ensureControlDb(env);
+    await env.CONTROL_DB.prepare(
+      "INSERT INTO control_meta (key,value) VALUES ('rev','1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+    ).run();
+    return;
+  }
+  const rev = Number(await env.STATE.get("board_rev")) || 0;
+  await env.STATE.put("board_rev", String(rev + 1));
+}
+
+async function boardRev(env) {
+  if (env.CONTROL_DB) {
+    await ensureControlDb(env);
+    const r = await env.CONTROL_DB.prepare(
+      "SELECT value FROM control_meta WHERE key = 'rev'",
+    ).first();
+    return Number(r?.value) || 0;
+  }
+  return Number(await env.STATE.get("board_rev")) || 0;
+}
+
 async function saveTasks(env, tasks) {
+  if (env.CONTROL_DB) {
+    await ensureControlDb(env);
+    const stmts = [env.CONTROL_DB.prepare("DELETE FROM control_tasks")];
+    for (const t of tasks) {
+      stmts.push(
+        env.CONTROL_DB.prepare(
+          "INSERT OR REPLACE INTO control_tasks (id,data,updated_at) VALUES (?,?,?)",
+        ).bind(t.id, JSON.stringify(t), t.updated_at || nowIso()),
+      );
+    }
+    await env.CONTROL_DB.batch(stmts);
+    await bumpBoardRev(env);
+    return;
+  }
   await kvPut(env, "tasks", tasks);
+  await bumpBoardRev(env);
+}
+
+async function getFinding(env, key) {
+  if (env.CONTROL_DB) {
+    await ensureControlDb(env);
+    const r = await env.CONTROL_DB.prepare(
+      "SELECT data FROM control_findings WHERE finding_key = ?",
+    ).bind(key).first();
+    return r ? JSON.parse(r.data) : null;
+  }
+  return kvGet(env, `finding:${key}`, null);
+}
+
+async function saveFinding(env, f) {
+  if (env.CONTROL_DB) {
+    await ensureControlDb(env);
+    await env.CONTROL_DB.prepare(
+      "INSERT OR REPLACE INTO control_findings (finding_key,data,updated_at) VALUES (?,?,?)",
+    ).bind(
+      f.finding_key,
+      JSON.stringify(f),
+      f.updated_at || f.last_seen_at || nowIso(),
+    ).run();
+    return;
+  }
+  await kvPut(env, `finding:${f.finding_key}`, f);
 }
 
 async function addTask(
@@ -1208,6 +1339,16 @@ function formatFinding(f) {
 }
 
 async function listFindings(env, status = "open", limit = 100) {
+  if (env.CONTROL_DB) {
+    await ensureControlDb(env);
+    const res = await env.CONTROL_DB.prepare(
+      "SELECT data FROM control_findings ORDER BY updated_at DESC",
+    ).all();
+    const out = (res.results || [])
+      .map((r) => JSON.parse(r.data))
+      .filter((f) => !status || f.status === status);
+    return out.slice(0, limit);
+  }
   const list = await env.STATE.list({ prefix: "finding:" });
   const out = [];
   for (const k of list.keys || []) {
@@ -1216,6 +1357,10 @@ async function listFindings(env, status = "open", limit = 100) {
   }
   out.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
   return out.slice(0, limit);
+}
+
+async function getFindingsAll(env) {
+  return listFindings(env, null, 500);
 }
 
 async function handleFindingsPost(request, env) {
@@ -1229,24 +1374,23 @@ async function handleFindingsPost(request, env) {
   for (const raw of arr) {
     const f = normalizeFinding(raw);
     if (!f.finding_key || !f.title) continue;
-    const key = `finding:${f.finding_key}`;
-    const existing = await kvGet(env, key, null);
+    const existing = await getFinding(env, f.finding_key);
     if (existing) {
       existing.last_seen_at = nowIso();
       existing.count = (existing.count || 1) + 1;
       existing.severity = f.severity;
       existing.lane = f.lane;
       if (existing.status === "done") existing.status = "open";
-      await kvPut(env, key, existing);
+      await saveFinding(env, existing);
       stored.push(existing.finding_key);
     } else {
       const rec = { ...f, status: "open", created_at: nowIso(), last_seen_at: nowIso(), count: 1 };
-      await kvPut(env, key, rec);
+      await saveFinding(env, rec);
       stored.push(rec.finding_key);
       await sendToChannel(env, "investigator", formatFinding(rec));
     }
   }
-  await env.STATE.delete("board_snapshot_cache");
+  await bumpBoardRev(env);
   return Response.json({ ok: true, stored });
 }
 
@@ -1270,7 +1414,8 @@ async function handleFindingsAck(request, env) {
     await kvPut(env, kvKey, f);
     updated++;
   }
-  await env.STATE.delete("board_snapshot_cache");
+  await kvPut(env, "findings_all", await listFindings(env, null, 500));
+  await bumpBoardRev(env);
   return Response.json({ ok: true, updated });
 }
 
@@ -2595,16 +2740,34 @@ const BOARD_DISCORD_KEYS = [
   "investigator",
 ];
 
+function cleanDiscordText(s) {
+  let text = String(s || "");
+  text = text.replace(/```[\s\S]*?```/g, (m) => m.replace(/```/g, ""));
+  text = text.replace(/`([^`]+)`/g, "$1");
+  text = text.replace(/\*\*([^*]+)\*\*/g, "$1");
+  text = text.replace(/__([^_]+)__/g, "$1");
+  text = text.replace(/~~([^~]+)~~/g, "$1");
+  text = text.replace(/(^|\s)[*_]([^*_]+)[*_]/g, "$1$2");
+  text = text.replace(/<@&?\d+>/g, "@mention");
+  text = text.replace(/<#\d+>/g, "#channel");
+  text = text.replace(/<a?:([A-Za-z0-9_]+):\d+>/g, ":$1:");
+  text = text.replace(/<https?:\/\/[^>]+>/g, (m) => m.slice(1, -1));
+  text = text.replace(/\u200b/g, "");
+  text = text.replace(/\n{3,}/g, "\n\n");
+  text = text.replace(/[ \t]+/g, " ");
+  return text.trim();
+}
+
 function redactBoardText(s) {
-  return String(s || "")
+  const text = String(s || "")
     .replace(/\b[a-f0-9]{32,}\b/gi, "[redacted]")
-    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
-    .slice(0, 600);
+    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]");
+  return cleanDiscordText(text).slice(0, 600);
 }
 
 async function getDiscordBoard(env) {
   const cached = await kvGet(env, "board_discord_cache", null);
-  if (cached && Date.now() - Date.parse(cached.at) < 30000) return cached;
+  if (cached && Date.now() - Date.parse(cached.at) < 5000) return cached;
   const channels = [];
   const recent = [];
   await Promise.all(
@@ -2620,14 +2783,16 @@ async function getDiscordBoard(env) {
           name: def.name,
           id,
           url: `https://discord.com/channels/${GUILD_ID}/${id}`,
-          last_message: last ? redactBoardText(last.content) : "",
+          last_message: last ? redactBoardText(last.content).slice(0, 180) : "",
           last_at: last ? last.timestamp : null,
         });
         for (const m of arr) {
           recent.push({
+            id: m.id,
             channel: def.name,
+            channel_id: id,
             author: m.author?.username || "unknown",
-            content: redactBoardText(m.content),
+            content: redactBoardText(m.content).slice(0, 500),
             at: m.timestamp,
           });
         }
@@ -2647,16 +2812,33 @@ async function getDiscordBoard(env) {
     (a, b) => BOARD_DISCORD_KEYS.indexOf(a.key) - BOARD_DISCORD_KEYS.indexOf(b.key),
   );
   recent.sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")));
-  const snap = { at: nowIso(), channels, recent: recent.slice(0, 24) };
+  const seenChannels = new Set();
+  const uniqueChannels = channels.filter((c) => {
+    if (!c.id) return true;
+    if (seenChannels.has(c.id)) return false;
+    seenChannels.add(c.id);
+    return true;
+  });
+  const seenMessages = new Set();
+  const uniqueRecent = recent.filter((m) => {
+    if (!m.id) return true;
+    if (seenMessages.has(m.id)) return false;
+    seenMessages.add(m.id);
+    return true;
+  });
+  const nameById = new Map(uniqueChannels.map((c) => [c.id, c.name]));
+  for (const m of uniqueRecent) {
+    if (m.channel_id && nameById.has(m.channel_id)) m.channel = nameById.get(m.channel_id);
+  }
+  const snap = { at: nowIso(), channels: uniqueChannels, recent: uniqueRecent.slice(0, 12) };
   await kvPut(env, "board_discord_cache", snap);
   return snap;
 }
 
 async function boardSnapshot(env) {
-  const cached = await kvGet(env, "board_snapshot_cache", null);
-  if (cached && Date.now() - Date.parse(cached.now) < 25000) return cached;
   const tasks = (await getTasks(env)).map(normalizeBoardTask);
-  const findings = await listFindings(env, null, 200);
+  const findings = await getFindingsAll(env);
+  const rev = await boardRev(env);
   const [manager, streaming, extraction, investigator, discord] = await Promise.all([
     boardChat(env, MANAGER_ID, "Manager"),
     boardChat(env, TARGETS.find((t) => t.lane === "streaming").id, "Streaming"),
@@ -2692,6 +2874,7 @@ async function boardSnapshot(env) {
   const snap = {
     ok: true,
     now: nowIso(),
+    rev,
     tasks,
     findings,
     discord,
@@ -2714,7 +2897,6 @@ async function boardSnapshot(env) {
     },
     chats: { manager, streaming, extraction, investigator },
   };
-  await kvPut(env, "board_snapshot_cache", snap);
   return snap;
 }
 
@@ -2726,7 +2908,6 @@ async function handleBoard(request, env) {
   const find = (id) => tasks.find((t) => t.id === String(id || ""));
   const save = async () => {
     await saveTasks(env, tasks);
-    await env.STATE.delete("board_snapshot_cache");
   };
 
   if (action === "add") {
@@ -2755,7 +2936,6 @@ async function handleBoard(request, env) {
     if (!task) return new Response("task not found", { status: 404 });
     const next = tasks.filter((t) => t.id !== task.id);
     await saveTasks(env, next);
-    await env.STATE.delete("board_snapshot_cache");
     return Response.json({ ok: true });
   }
 
@@ -2842,7 +3022,7 @@ async function handleBoard(request, env) {
   if (action === "finding-to-task") {
     const key = String(body.finding_key || "").trim();
     if (!key) return new Response("finding_key required", { status: 400 });
-    const finding = await kvGet(env, `finding:${key}`, null);
+    const finding = await getFinding(env, key);
     if (!finding) return new Response("finding not found", { status: 404 });
     const task = normalizeBoardTask({
       id: crypto.randomUUID().slice(0, 8),
@@ -2874,7 +3054,7 @@ async function handleBoard(request, env) {
     finding.status = "ack";
     finding.task_id = task.id;
     finding.updated_at = nowIso();
-    await kvPut(env, `finding:${key}`, finding);
+    await saveFinding(env, finding);
     await save();
     return Response.json({ ok: true, task });
   }
@@ -3163,7 +3343,14 @@ export default {
     const isBoard = !!(env.BOARD_KEY && boardKey === env.BOARD_KEY);
     if (url.pathname === "/api/board") {
       if (!isBoard) return new Response("forbidden", { status: 403 });
-      return handleBoard(request, env);
+      const res = await handleBoard(request, env);
+      res.headers.set("Cache-Control", "no-store");
+      return res;
+    }
+    if (url.pathname === "/api/board/rev") {
+      if (!isBoard) return new Response("forbidden", { status: 403 });
+      const rev = await boardRev(env);
+      return Response.json({ rev }, { headers: { "Cache-Control": "no-store" } });
     }
 
     const debugAction =
@@ -3414,16 +3601,16 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
 }
 .channel:hover{border-color:rgba(91,140,255,.5); transform:translateY(-1px)}
 .ch-name{font-size:12px; font-weight:800; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
-.ch-last{font-size:10.5px; color:#b8c6df; line-height:1.35; margin-top:5px; max-height:30px; overflow:hidden}
+.ch-last{font-size:10.5px; color:#b8c6df; line-height:1.35; margin-top:5px; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden}
 .ch-time{font-size:10px; color:var(--muted); margin-top:5px}
-.feed{margin-top:10px; border:1px solid var(--line); border-radius:14px; overflow:hidden; background:rgba(0,0,0,.12)}
+.feed{margin-top:10px; border:1px solid var(--line); border-radius:14px; overflow:auto; max-height:520px; background:rgba(0,0,0,.12)}
 .msg{padding:10px 12px; border-bottom:1px solid var(--line)}
 .msg:last-child{border-bottom:0}
 .msg-top{display:flex; align-items:center; gap:7px; flex-wrap:wrap}
 .ch-badge{font-size:9px; font-weight:850; border:1px solid var(--line); border-radius:6px; padding:2px 5px; color:var(--muted); background:rgba(255,255,255,.03)}
 .msg-author{font-size:11px; font-weight:750; color:var(--text)}
 .msg-time{font-size:10px; color:var(--muted); margin-left:auto}
-.msg-body{font-size:11.5px; color:#c8d5eb; line-height:1.4; margin-top:4px; white-space:pre-wrap; word-break:break-word}
+.msg-body{font-size:11.5px; color:#c8d5eb; line-height:1.4; margin-top:4px; white-space:pre-wrap; word-break:break-word; max-height:140px; overflow:auto}
 @media(max-width:1200px){.stats{grid-template-columns:repeat(3,1fr)}}
 @media(max-width:700px){header{padding:12px} main{padding:12px} .stats{grid-template-columns:repeat(2,1fr)} .toolbar input{min-width:0; flex:1} .lane{min-width:980px}}
 </style>
@@ -3500,7 +3687,7 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   });
   var KEY_STORE = 'cloudhub_board_key';
   var params = new URLSearchParams(location.search);
-  var state = { key: params.get('key') || localStorage.getItem(KEY_STORE) || '', data: null, dragging: false, filters: { lane: 'all', priority: 'all', source: 'all', q: '' } };
+  var state = { key: params.get('key') || localStorage.getItem(KEY_STORE) || '', data: null, rev: null, dragging: false, filters: { lane: 'all', priority: 'all', source: 'all', q: '' } };
   if (state.key) localStorage.setItem(KEY_STORE, state.key);
 
   function $(id){ return document.getElementById(id); }
@@ -3526,7 +3713,12 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
 
   function load(){
     var live = $('liveText'); if (live) live.textContent = 'loading…';
-    return api('/api/board').then(function(d){ state.data = d; render(); }).catch(function(e){ toast(e.message); if (live) live.textContent = 'load error: ' + e.message; });
+    return api('/api/board').then(function(d){ state.data = d; state.rev = d.rev; render(); }).catch(function(e){ toast(e.message); if (live) live.textContent = 'load error: ' + e.message; });
+  }
+
+  function checkRev(){
+    if (state.dragging || !state.key) return;
+    api('/api/board/rev').then(function(d){ if (d.rev !== state.rev) load(); }).catch(function(){});
   }
 
   function renderStats(){
@@ -3712,7 +3904,8 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   $('keyInput').addEventListener('keydown', function(e){ if(e.key==='Enter') $('keySubmit').click(); });
 
   if (state.key) load(); else showGate();
-  setInterval(function(){ if (!document.hidden && !state.dragging) load(); }, 10000);
+  setInterval(function(){ if (!document.hidden && !state.dragging) load(); }, 5000);
+  setInterval(checkRev, 1000);
 })();
 </script>
 </body>

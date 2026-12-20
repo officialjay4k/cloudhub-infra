@@ -7,6 +7,11 @@ preview_urls = false
 binding = "STATE"
 id = "1d614b210e284feda9b0ffbfa8ce3dc3"
 
+[[d1_databases]]
+binding = "CONTROL_DB"
+database_name = "cloudhub-control"
+database_id = "2502f0fd-9935-4f56-9110-6a2c4f76335c"
+
 [triggers]
 crons = ["*/1 * * * *"]
 
