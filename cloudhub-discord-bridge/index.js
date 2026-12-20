@@ -57,6 +57,23 @@ const CHAT_CHOICES = [
 const COMMANDS = [
   { name: "status", description: "Show CloudHub status", type: 1 },
   {
+    name: "sleep",
+    description: "Set sleep mode for the manager",
+    type: 1,
+    options: [
+      {
+        type: 3,
+        name: "state",
+        description: "true = asleep, false = awake",
+        required: true,
+        choices: [
+          { name: "true", value: "true" },
+          { name: "false", value: "false" },
+        ],
+      },
+    ],
+  },
+  {
     name: "nudge",
     description: "Send a nudge to a chat",
     type: 1,
@@ -1118,10 +1135,13 @@ async function maybeRunAiCheck(env, force = false) {
     if (last && Date.now() - Date.parse(last) < AI_INTERVAL_MS) return;
   }
   if (await managerIsRunning(env)) return;
-  await sendManager(
-    env,
-    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, /workspace/project/context_brief.md, and /workspace/project/OVERNIGHT_QUEUE.md. Then: (1) GET /tasks; pick the highest-priority backlog item (P0 > P1 > P2, user tasks first, respect lane); push the next item to extraction and mark it in_progress with POST /tasks {\"action\":\"start\",\"title\":\"<id>\"}; when extraction finishes, mark it done with {\"action\":\"done\",\"title\":\"<id>\"} and push the next — extraction must never idle overnight; (2) inspect streaming and report only on streaming/test-ready; (3) you have unlimited co-overseer access: POST /escalate with silent:true for important help/questions while the user is asleep; continue reversible work while waiting; (4) hard-save the queue/specs to OVERNIGHT_QUEUE.md, manager_state.json, context_brief.md, STANDING_ORDER.md. Use 12-hour AM/PM ET. Do not create new conversations or sandboxes. Internal AI check: no Discord post unless a user-facing streaming report or real test milestone.",
-  );
+  const asleep = (await env.STATE.get("user_sleep")) === "1";
+  const sleepLine = asleep
+    ? " USER IS ASLEEP (explicit /sleep): keep both worker chats alive and working; only use silent /escalate for important help; no Discord unless a critical/test-ready milestone. Do not infer sleep from time."
+    : " User is awake; normal reporting.";
+  const base =
+    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, /workspace/project/context_brief.md, and /workspace/project/OVERNIGHT_QUEUE.md. Then: (1) GET /tasks; pick the highest-priority backlog item (P0 > P1 > P2, user tasks first, respect lane); push the next item to extraction and mark it in_progress with POST /tasks {\"action\":\"start\",\"title\":\"<id>\"}; when extraction finishes, mark it done with {\"action\":\"done\",\"title\":\"<id>\"} and push the next — extraction must never idle overnight; (2) inspect streaming and report only on streaming/test-ready; (3) you have unlimited co-overseer access: POST /escalate with silent:true for important help/questions while the user is asleep; continue reversible work while waiting; (4) hard-save the queue/specs to OVERNIGHT_QUEUE.md, manager_state.json, context_brief.md, STANDING_ORDER.md. Use 12-hour AM/PM ET. Do not create new conversations or sandboxes. Internal AI check: no Discord post unless a user-facing streaming report or real test milestone.";
+  await sendManager(env, base + sleepLine);
   await env.STATE.put("last_ai_check_at", nowIso());
 }
 
@@ -1592,6 +1612,35 @@ async function handleInteraction(env, interaction) {
       const name = interaction.data.name;
       if (name === "status") {
         content = await formatStatus(env);
+      } else if (name === "sleep") {
+        const uid = interaction.member?.user?.id || interaction.user?.id;
+        if (uid !== env.USER_ID) {
+          content = "❌ Only the owner can set sleep mode.";
+        } else {
+          const state = optionValue(interaction, "state") === "true";
+          await env.STATE.put("user_sleep", state ? "1" : "0");
+          if (state) {
+            await env.STATE.put("user_sleep_since", nowIso());
+            await sendManager(
+              env,
+              "🌙 USER ASLEEP — sleep mode set via /sleep.\n" +
+                "- Verify autonomous mode.\n" +
+                "- Keep both worker chats alive and working unless there is truly nothing else to do.\n" +
+                "- Keep pushing the next extraction task; do not let either chat idle.\n" +
+                "- You can message the overseer anytime for important help/questions: POST /escalate with silent:true (unlimited; no Discord post). Continue reversible work while waiting.\n" +
+                "- Do not wake the user for non-critical items. Only /notify for a critical or test-ready milestone.\n" +
+                "- Update manager_state.json and context_brief.md with sleep_mode.",
+            );
+            content = "🌙 Sleep mode ON — manager notified.";
+          } else {
+            await env.STATE.delete("user_sleep_since");
+            await sendManager(
+              env,
+              "☀️ USER AWAKE — sleep mode off. Normal reporting resumes. You can /notify streaming/test-ready milestones as usual.",
+            );
+            content = "☀️ Sleep mode OFF — manager notified.";
+          }
+        }
       } else if (name === "nudge") {
         const chat = optionValue(interaction, "chat");
         const message = optionValue(interaction, "message");
