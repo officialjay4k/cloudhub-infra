@@ -1391,6 +1391,7 @@ async function maybeUptimeRobotCheck(env, force = false) {
   if (data.stat !== "ok") return;
 
   const monitors = data.monitors || [];
+  await env.STATE.put("utr_monitors_at", nowIso());
   await kvPut(
     env,
     "utr_monitors",
@@ -2664,6 +2665,7 @@ async function boardSnapshot(env) {
     getDiscordBoard(env),
   ]);
   const uptime = (await kvGet(env, "utr_monitors", [])) || [];
+  const uptimeAt = await env.STATE.get("utr_monitors_at");
   const taskCounts = {
     total: tasks.length,
     backlog: 0,
@@ -2694,6 +2696,7 @@ async function boardSnapshot(env) {
     findings,
     discord,
     uptime,
+    uptime_at: uptimeAt,
     stats: {
       tasks: taskCounts,
       findings: findingCounts,
@@ -3437,6 +3440,7 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   <div class="live"><span id="liveDot" class="dot"></span><span id="liveText">connecting</span></div>
   <div class="spacer"></div>
   <button class="btn small" id="findingsBtn">🔎 Findings <span id="findingCount">0</span></button>
+  <button class="btn small" id="lockBtn">🔒 Lock</button>
   <button class="btn small" id="refreshBtn">↻ Refresh</button>
   <button class="btn primary" id="addBtn">+ Task</button>
 </header>
@@ -3611,7 +3615,7 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   function renderUptime(){
     var d = state.data; if(!d) return;
     var u = d.uptime || [];
-    $('uptimeUpdated').textContent = u.length ? u.length + ' monitors' : '';
+    $('uptimeUpdated').textContent = u.length ? (d.uptime_at ? 'last check ' + et(d.uptime_at) : u.length + ' monitors') : '';
     $('uptimeList').innerHTML = u.length ? u.map(function(m){
       return '<a class="channel" href="' + esc(m.url || '#') + '" target="_blank" rel="noreferrer"><div class="ch-name">' + (m.up ? '🟢' : '🔴') + ' ' + esc(m.name) + '</div><div class="ch-last">' + (m.up ? 'UP' : 'DOWN') + (m.uptime != null ? ' · ' + esc(m.uptime) + '% uptime' : '') + (m.response_ms != null ? ' · ' + esc(m.response_ms) + 'ms' : '') + '</div></a>';
     }).join('') : '<div class="empty">No UptimeRobot monitors cached yet</div>';
@@ -3642,7 +3646,7 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
       var body = { id: id };
       if (act === 'p0' || act === 'p1' || act === 'p2') { body.action = 'priority'; body.priority = act.toUpperCase(); }
       else if (act === 'next') { body.action = 'move'; body.status = t.do_next ? 'backlog' : 'do_next'; body.do_next = !t.do_next; }
-      else if (act === 'push') { body.action = 'push'; }
+      else if (act === 'push') { if (!confirm('Push ' + id + ' to ' + laneLabel(t.lane) + '?')) return; body.action = 'push'; }
       else if (act === 'done') { body.action = 'done'; }
       else if (act === 'edit') {
         var title = prompt('Task title', t.title); if (title == null) return;
@@ -3677,6 +3681,7 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   });
 
   $('refreshBtn').onclick = function(){ load(); };
+  $('lockBtn').onclick = function(){ localStorage.removeItem(KEY_STORE); state.key=''; showGate(); };
   $('findingsBtn').onclick = function(){ $('findingsPanel').classList.toggle('open'); };
   $('closeFindings').onclick = function(){ $('findingsPanel').classList.remove('open'); };
   $('addBtn').onclick = function(){ $('addDialog').showModal(); };
