@@ -2695,6 +2695,9 @@ function normalizeBoardTask(t, i = 0) {
 }
 
 async function boardChat(env, id, label) {
+  const cacheKey = `board_chat:${id}`;
+  const cached = await kvGet(env, cacheKey, null);
+  if (cached && Date.now() - Date.parse(cached.at) < 10000) return cached;
   try {
     const data = await oh(env, "GET", `/api/v1/app-conversations?ids=${id}`);
     const info = (Array.isArray(data) ? data : data.items || [])[0] || {};
@@ -2704,15 +2707,18 @@ async function boardChat(env, id, label) {
       const a = latestAssistant(events);
       if (a) last = eventText(a).replace(/\n/g, " ").slice(0, 180);
     } catch {}
-    return {
+    const result = {
       id,
       label,
+      at: nowIso(),
       execution_status: info.execution_status || null,
       sandbox_status: info.sandbox_status || null,
       context_pct: contextPct(info),
       updated_at: info.updated_at || null,
       last_message: last,
     };
+    await kvPut(env, cacheKey, result);
+    return result;
   } catch (e) {
     return {
       id,
@@ -2839,13 +2845,17 @@ async function boardSnapshot(env) {
   const tasks = (await getTasks(env)).map(normalizeBoardTask);
   const findings = await getFindingsAll(env);
   const rev = await boardRev(env);
-  const [manager, streaming, extraction, investigator, discord] = await Promise.all([
+  const [manager, streaming, extraction, investigator] = await Promise.all([
     boardChat(env, MANAGER_ID, "Manager"),
     boardChat(env, TARGETS.find((t) => t.lane === "streaming").id, "Streaming"),
     boardChat(env, TARGETS.find((t) => t.lane === "extraction").id, "Extraction"),
     boardChat(env, INVESTIGATOR_ID, "Investigator"),
-    getDiscordBoard(env),
   ]);
+  const discord = await kvGet(env, "board_discord_cache", {
+    at: null,
+    channels: [],
+    recent: [],
+  });
   const uptime = (await kvGet(env, "utr_monitors", [])) || [];
   const uptimeAt = await env.STATE.get("utr_monitors_at");
   const taskCounts = {
@@ -3139,6 +3149,11 @@ export default {
     } catch (e) {
       console.error("digest:", e);
     }
+    try {
+      _ctx.waitUntil(getDiscordBoard(env).catch(() => {}));
+    } catch (e) {
+      console.error("discord cache:", e);
+    }
   },
 
   async fetch(request, env, ctx) {
@@ -3351,6 +3366,11 @@ export default {
       if (!isBoard) return new Response("forbidden", { status: 403 });
       const rev = await boardRev(env);
       return Response.json({ rev }, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (url.pathname === "/api/board/discord") {
+      if (!isBoard) return new Response("forbidden", { status: 403 });
+      const res = await getDiscordBoard(env);
+      return Response.json(res, { headers: { "Cache-Control": "no-store" } });
     }
 
     const debugAction =
@@ -3629,6 +3649,8 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   <div class="brand"><span class="cloud">☁️</span><span>CloudHub Control<small>queue · chats · live stats</small></span></div>
   <div class="live"><span id="liveDot" class="dot"></span><span id="liveText">connecting</span></div>
   <div class="spacer"></div>
+  <button class="btn small" id="jumpUptime">🛰️ Uptime</button>
+  <button class="btn small" id="jumpDiscord">📡 Discord</button>
   <button class="btn small" id="findingsBtn">🔎 Findings <span id="findingCount">0</span></button>
   <button class="btn small" id="lockBtn">🔒 Lock</button>
   <button class="btn small" id="refreshBtn">↻ Refresh</button>
@@ -3645,9 +3667,9 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
     <span class="hint" id="lastUpdated">last updated —</span>
   </section>
   <section id="board" class="board"></section>
-  <section class="section-head"><h2>🛰️ UptimeRobot</h2><span id="uptimeUpdated" class="hint"></span></section>
+  <section class="section-head" id="uptime"><h2>🛰️ UptimeRobot</h2><span id="uptimeUpdated" class="hint"></span></section>
   <div id="uptimeList" class="channels"></div>
-  <section class="section-head"><h2>📡 Discord live</h2><span id="discordUpdated" class="hint"></span></section>
+  <section class="section-head" id="discord"><h2>📡 Discord live</h2><span id="discordUpdated" class="hint"></span></section>
   <div id="discordChannels" class="channels"></div>
   <div id="discordFeed" class="feed"></div>
 </main>
@@ -3687,7 +3709,7 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   });
   var KEY_STORE = 'cloudhub_board_key';
   var params = new URLSearchParams(location.search);
-  var state = { key: params.get('key') || localStorage.getItem(KEY_STORE) || '', data: null, rev: null, dragging: false, filters: { lane: 'all', priority: 'all', source: 'all', q: '' } };
+  var state = { key: params.get('key') || localStorage.getItem(KEY_STORE) || '', data: null, rev: null, dragging: false, discordLoading: false, filters: { lane: 'all', priority: 'all', source: 'all', q: '' } };
   if (state.key) localStorage.setItem(KEY_STORE, state.key);
 
   function $(id){ return document.getElementById(id); }
@@ -3712,8 +3734,14 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   }
 
   function load(){
-    var live = $('liveText'); if (live) live.textContent = 'loading…';
-    return api('/api/board').then(function(d){ state.data = d; state.rev = d.rev; render(); }).catch(function(e){ toast(e.message); if (live) live.textContent = 'load error: ' + e.message; });
+    var live = $('liveText'); if (live && !state.data) live.textContent = 'loading…';
+    return api('/api/board').then(function(d){ state.data = d; state.rev = d.rev; render(); if (location.hash) { var el = document.querySelector(location.hash); if (el) el.scrollIntoView({ block: 'start' }); } if (!d.discord || !d.discord.channels || !d.discord.channels.length) loadDiscord(); }).catch(function(e){ toast(e.message); if (live) live.textContent = 'load error: ' + e.message; });
+  }
+
+  function loadDiscord(){
+    if (state.discordLoading || !state.key) return;
+    state.discordLoading = true;
+    api('/api/board/discord').then(function(disc){ if (state.data) { state.data.discord = disc; renderDiscord(); } }).catch(function(){}).finally(function(){ state.discordLoading = false; });
   }
 
   function checkRev(){
@@ -3831,7 +3859,7 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
     $('discordUpdated').textContent = disc.at ? 'updated ' + et(disc.at) : '';
     $('discordChannels').innerHTML = chans.length ? chans.map(function(c){
       return '<a class="channel" href="' + esc(c.url || '#') + '" target="_blank" rel="noreferrer"><div class="ch-name">' + esc(c.name) + '</div><div class="ch-last">' + esc(c.last_message || 'no messages') + '</div><div class="ch-time">' + esc(c.last_at ? et(c.last_at) : '') + '</div></a>';
-    }).join('') : '<div class="empty">No channels</div>';
+    }).join('') : '<div class="empty">' + (disc.at ? 'No channels' : 'Loading Discord…') + '</div>';
     $('discordFeed').innerHTML = feed.length ? feed.map(function(m){
       return '<div class="msg"><div class="msg-top"><span class="ch-badge">' + esc(m.channel) + '</span><span class="msg-author">' + esc(m.author) + '</span><span class="msg-time">' + et(m.at) + '</span></div><div class="msg-body">' + esc(m.content) + '</div></div>';
     }).join('') : '<div class="empty">No recent messages</div>';
@@ -3885,6 +3913,8 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   });
 
   $('refreshBtn').onclick = function(){ load(); };
+  $('jumpUptime').onclick = function(){ var e = $('uptime'); if (e) e.scrollIntoView({ behavior:'smooth', block:'start' }); };
+  $('jumpDiscord').onclick = function(){ var e = $('discord'); if (e) e.scrollIntoView({ behavior:'smooth', block:'start' }); };
   $('lockBtn').onclick = function(){ localStorage.removeItem(KEY_STORE); state.key=''; showGate(); };
   $('findingsBtn').onclick = function(){ $('findingsPanel').classList.toggle('open'); };
   $('closeFindings').onclick = function(){ $('findingsPanel').classList.remove('open'); };
@@ -3906,6 +3936,7 @@ dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
   if (state.key) load(); else showGate();
   setInterval(function(){ if (!document.hidden && !state.dragging) load(); }, 5000);
   setInterval(checkRev, 1000);
+  setInterval(loadDiscord, 10000);
 })();
 </script>
 </body>
