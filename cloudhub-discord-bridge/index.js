@@ -1289,7 +1289,6 @@ async function maybeDailyDigest(env, force = false) {
   const today = etDate(now);
   const last = await env.STATE.get("last_digest_date");
   if (!force && last === today) return;
-  await env.STATE.put("last_digest_date", today);
 
   const status = await formatStatus(env);
   const deploy = await getVercelDeployCount(env);
@@ -1298,6 +1297,18 @@ async function maybeDailyDigest(env, force = false) {
     acc[t.status] = (acc[t.status] || 0) + 1;
     return acc;
   }, {});
+  const rank = (p) => (p === "P0" ? 0 : p === "P1" ? 1 : 2);
+  const inProgress = tasks
+    .filter((t) => t.status === "in_progress")
+    .slice(0, 6)
+    .map((t) => `• ${t.id} ${String(t.title || "").slice(0, 90)}`)
+    .join("\n");
+  const nextUp = tasks
+    .filter((t) => t.status === "backlog")
+    .sort((a, b) => rank(a.priority) - rank(b.priority))
+    .slice(0, 6)
+    .map((t) => `• ${t.id} ${t.priority || "P?"} ${String(t.title || "").slice(0, 90)}`)
+    .join("\n");
   const lines = [
     `☀️ **Good morning — CloudHub daily brief** · ${today}`,
     "",
@@ -1307,8 +1318,18 @@ async function maybeDailyDigest(env, force = false) {
       ? `📦 **Deploys today:** ${deploy.count}/${deploy.limit}${deploy.count >= 90 ? " ⚠️" : ""}`
       : "📦 **Deploys:** Vercel token not configured.",
     `📋 **Tasks:** ${counts.backlog || 0} backlog · ${counts.in_progress || 0} in progress · ${counts.done || 0} done`,
-  ];
-  await sendToChannel(env, "daily", lines.join("\n"));
+    inProgress ? `🔥 **In progress:**\n${inProgress}` : "",
+    nextUp ? `⏭️ **Next up:**\n${nextUp}` : "",
+  ].filter(Boolean);
+  const first = await sendToChannel(env, "daily", lines.join("\n"));
+  const github = await formatGithub(env).catch(() => "🐙 **GitHub** — unavailable");
+  const quota = await formatQuota(env).catch(() => "💳 **Quota** — unavailable");
+  const second = await sendToChannel(
+    env,
+    "daily",
+    `${github}\n\n${quota}\n\n📨 Detailed per-conversation error/fix/push report follows from the manager.`,
+  );
+  if (first && second) await env.STATE.put("last_digest_date", today);
 }
 
 function hexToBytes(hex) {
