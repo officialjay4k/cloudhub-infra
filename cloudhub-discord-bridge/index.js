@@ -1246,6 +1246,7 @@ async function handleFindingsPost(request, env) {
       await sendToChannel(env, "investigator", formatFinding(rec));
     }
   }
+  await env.STATE.delete("board_snapshot_cache");
   return Response.json({ ok: true, stored });
 }
 
@@ -1269,6 +1270,7 @@ async function handleFindingsAck(request, env) {
     await kvPut(env, kvKey, f);
     updated++;
   }
+  await env.STATE.delete("board_snapshot_cache");
   return Response.json({ ok: true, updated });
 }
 
@@ -1317,7 +1319,7 @@ async function maybeRunAiCheck(env, force = false) {
     ? " USER IS ASLEEP (explicit /sleep): keep both worker chats alive and working; only use silent /escalate for important help; no Discord unless a critical/test-ready milestone. Do not infer sleep from time."
     : " User is awake; normal reporting.";
   const base =
-    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, /workspace/project/context_brief.md, and /workspace/project/OVERNIGHT_QUEUE.md. Then: (1) GET /tasks; pick the highest-priority backlog item (P0 > P1 > P2, user tasks first, respect lane); push the next item to extraction and mark it in_progress with POST /tasks {\"action\":\"start\",\"title\":\"<id>\"}; when extraction finishes, mark it done with {\"action\":\"done\",\"title\":\"<id>\"} and push the next — extraction must never idle overnight. Also GET /findings with X-Manager-Key; triage open findings: dedupe by finding_key, create tasks with source investigator/lane/priority, then POST /findings/ack. (2) inspect streaming and report only on streaming/test-ready; (3) you have unlimited co-overseer access: POST /escalate with silent:true for important help/questions while the user is asleep; continue reversible work while waiting; (4) hard-save the queue/specs to OVERNIGHT_QUEUE.md, manager_state.json, context_brief.md, STANDING_ORDER.md. Use 12-hour AM/PM ET. At 8:00 AM ET, send the daily brief to ☀️・daily: overnight progress, queue, blockers, and today's plan; do not skip. Do not create new conversations or sandboxes. Internal AI check: no Discord post unless a user-facing streaming report or real test milestone.";
+    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, /workspace/project/context_brief.md, and /workspace/project/OVERNIGHT_QUEUE.md. Then: (1) GET /tasks; pick a do_next item first (per lane), then the highest-priority backlog item (P0 > P1 > P2, user tasks first, respect lane, oldest/order first); push the next item to extraction and mark it in_progress with POST /tasks {\"action\":\"start\",\"title\":\"<id>\"}; when extraction finishes, mark it done with {\"action\":\"done\",\"title\":\"<id>\"} and push the next — extraction must never idle overnight. Also GET /findings with X-Manager-Key; triage open findings: dedupe by finding_key, create tasks with source investigator/lane/priority, then POST /findings/ack. (2) inspect streaming and report only on streaming/test-ready; (3) you have unlimited co-overseer access: POST /escalate with silent:true for important help/questions while the user is asleep; continue reversible work while waiting; (4) hard-save the queue/specs to OVERNIGHT_QUEUE.md, manager_state.json, context_brief.md, STANDING_ORDER.md. Use 12-hour AM/PM ET. At 8:00 AM ET, send the daily brief to ☀️・daily: overnight progress, queue, blockers, and today's plan; do not skip. Do not create new conversations or sandboxes. Internal AI check: no Discord post unless a user-facing streaming report or real test milestone.";
   await sendManager(env, base + sleepLine);
   await env.STATE.put("last_ai_check_at", nowIso());
 }
@@ -1389,6 +1391,19 @@ async function maybeUptimeRobotCheck(env, force = false) {
   if (data.stat !== "ok") return;
 
   const monitors = data.monitors || [];
+  await kvPut(
+    env,
+    "utr_monitors",
+    monitors.map((m) => ({
+      id: String(m.id),
+      name: m.friendly_name || String(m.id),
+      url: m.url || "",
+      status: Number(m.status),
+      up: Number(m.status) === 2,
+      uptime: m.uptime_ratio ?? null,
+      response_ms: m.average_response_time ?? null,
+    })),
+  );
   const prev = (await kvGet(env, "utr_status", {})) || {};
   const next = {};
   const alerts = [];
@@ -2514,6 +2529,356 @@ async function handleSupabaseAudit(request, env) {
   return Response.json({ ok: true, audit });
 }
 
+function normalizeBoardTask(t, i = 0) {
+  const created =
+    Date.parse(t.created_at || t.updated_at || "") || Date.now() - i * 1000;
+  return {
+    ...t,
+    status: ["backlog", "in_progress", "done"].includes(t.status)
+      ? t.status
+      : "backlog",
+    priority: ["P0", "P1", "P2"].includes(t.priority) ? t.priority : "P1",
+    lane: t.lane || "unassigned",
+    source: t.source || "unknown",
+    do_next: !!t.do_next,
+    order: Number.isFinite(Number(t.order)) ? Number(t.order) : created,
+    notes: String(t.notes || ""),
+    created_at: t.created_at || new Date(created).toISOString(),
+    updated_at: t.updated_at || new Date(created).toISOString(),
+  };
+}
+
+async function boardChat(env, id, label) {
+  try {
+    const data = await oh(env, "GET", `/api/v1/app-conversations?ids=${id}`);
+    const info = (Array.isArray(data) ? data : data.items || [])[0] || {};
+    let last = "";
+    try {
+      const events = await recentEvents(env, id, 1);
+      const a = latestAssistant(events);
+      if (a) last = eventText(a).replace(/\n/g, " ").slice(0, 180);
+    } catch {}
+    return {
+      id,
+      label,
+      execution_status: info.execution_status || null,
+      sandbox_status: info.sandbox_status || null,
+      context_pct: contextPct(info),
+      updated_at: info.updated_at || null,
+      last_message: last,
+    };
+  } catch (e) {
+    return {
+      id,
+      label,
+      execution_status: "unknown",
+      sandbox_status: "unknown",
+      context_pct: null,
+      updated_at: null,
+      last_message: String(e).slice(0, 120),
+    };
+  }
+}
+
+const BOARD_DISCORD_KEYS = [
+  "manager",
+  "decisions",
+  "alerts",
+  "checks",
+  "deploys",
+  "cost",
+  "tasks",
+  "github",
+  "daily",
+  "tests",
+  "investigator",
+];
+
+function redactBoardText(s) {
+  return String(s || "")
+    .replace(/\b[a-f0-9]{32,}\b/gi, "[redacted]")
+    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
+    .slice(0, 600);
+}
+
+async function getDiscordBoard(env) {
+  const cached = await kvGet(env, "board_discord_cache", null);
+  if (cached && Date.now() - Date.parse(cached.at) < 30000) return cached;
+  const channels = [];
+  const recent = [];
+  await Promise.all(
+    BOARD_DISCORD_KEYS.map(async (key) => {
+      const def = CHANNEL_DEFS.find((d) => d.key === key) || { name: key };
+      try {
+        const id = await channelIdFor(env, key);
+        const msgs = await discordGet(env, `/channels/${id}/messages?limit=3`);
+        const arr = Array.isArray(msgs) ? msgs : [];
+        const last = arr[0];
+        channels.push({
+          key,
+          name: def.name,
+          id,
+          url: `https://discord.com/channels/${GUILD_ID}/${id}`,
+          last_message: last ? redactBoardText(last.content) : "",
+          last_at: last ? last.timestamp : null,
+        });
+        for (const m of arr) {
+          recent.push({
+            channel: def.name,
+            author: m.author?.username || "unknown",
+            content: redactBoardText(m.content),
+            at: m.timestamp,
+          });
+        }
+      } catch (e) {
+        channels.push({
+          key,
+          name: def.name,
+          id: null,
+          url: null,
+          last_message: "unavailable",
+          last_at: null,
+        });
+      }
+    }),
+  );
+  channels.sort(
+    (a, b) => BOARD_DISCORD_KEYS.indexOf(a.key) - BOARD_DISCORD_KEYS.indexOf(b.key),
+  );
+  recent.sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")));
+  const snap = { at: nowIso(), channels, recent: recent.slice(0, 24) };
+  await kvPut(env, "board_discord_cache", snap);
+  return snap;
+}
+
+async function boardSnapshot(env) {
+  const cached = await kvGet(env, "board_snapshot_cache", null);
+  if (cached && Date.now() - Date.parse(cached.now) < 25000) return cached;
+  const tasks = (await getTasks(env)).map(normalizeBoardTask);
+  const findings = await listFindings(env, null, 200);
+  const [manager, streaming, extraction, investigator, discord] = await Promise.all([
+    boardChat(env, MANAGER_ID, "Manager"),
+    boardChat(env, TARGETS.find((t) => t.lane === "streaming").id, "Streaming"),
+    boardChat(env, TARGETS.find((t) => t.lane === "extraction").id, "Extraction"),
+    boardChat(env, INVESTIGATOR_ID, "Investigator"),
+    getDiscordBoard(env),
+  ]);
+  const uptime = (await kvGet(env, "utr_monitors", [])) || [];
+  const taskCounts = {
+    total: tasks.length,
+    backlog: 0,
+    in_progress: 0,
+    done: 0,
+    do_next: 0,
+    P0: 0,
+    P1: 0,
+    P2: 0,
+  };
+  for (const t of tasks) {
+    taskCounts[t.status] = (taskCounts[t.status] || 0) + 1;
+    if (t.do_next) taskCounts.do_next++;
+    taskCounts[t.priority] = (taskCounts[t.priority] || 0) + 1;
+  }
+  const findingCounts = { total: findings.length, open: 0, ack: 0, done: 0, P0: 0, P1: 0, P2: 0 };
+  for (const f of findings) {
+    findingCounts[f.status || "open"] = (findingCounts[f.status || "open"] || 0) + 1;
+    findingCounts[f.severity || "P2"] = (findingCounts[f.severity || "P2"] || 0) + 1;
+  }
+  const hb = await env.STATE.get("last_heartbeat");
+  const age = hb ? (Date.now() - Date.parse(hb)) / 1000 : null;
+  const audit = await kvGet(env, "supabase_audit", null);
+  const snap = {
+    ok: true,
+    now: nowIso(),
+    tasks,
+    findings,
+    discord,
+    uptime,
+    stats: {
+      tasks: taskCounts,
+      findings: findingCounts,
+      health: {
+        ok: age !== null && age < 600,
+        heartbeat: hb,
+        heartbeat_et: hb ? etDateTime(hb) : null,
+        age_seconds: age,
+        last_guard_at: await env.STATE.get("last_guard_at"),
+        last_ai_check_at: await env.STATE.get("last_ai_check_at"),
+        last_investigator_check_at: await env.STATE.get("last_investigator_check_at"),
+        last_digest_date: await env.STATE.get("last_digest_date"),
+      },
+      supabase: audit,
+    },
+    chats: { manager, streaming, extraction, investigator },
+  };
+  await kvPut(env, "board_snapshot_cache", snap);
+  return snap;
+}
+
+async function handleBoard(request, env) {
+  if (request.method === "GET") return Response.json(await boardSnapshot(env));
+  const body = await request.json();
+  const action = String(body.action || "");
+  const tasks = (await getTasks(env)).map(normalizeBoardTask);
+  const find = (id) => tasks.find((t) => t.id === String(id || ""));
+  const save = async () => {
+    await saveTasks(env, tasks);
+    await env.STATE.delete("board_snapshot_cache");
+  };
+
+  if (action === "add") {
+    const title = String(body.title || "").trim();
+    if (!title) return new Response("title required", { status: 400 });
+    const task = normalizeBoardTask({
+      id: crypto.randomUUID().slice(0, 8),
+      title: title.slice(0, 6000),
+      status: "backlog",
+      priority: ["P0", "P1", "P2"].includes(body.priority) ? body.priority : "P1",
+      lane: String(body.lane || "unassigned"),
+      source: "board",
+      do_next: body.do_next === true,
+      notes: String(body.notes || "").slice(0, 6000),
+      order: Date.now(),
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    });
+    tasks.push(task);
+    await save();
+    return Response.json({ ok: true, task });
+  }
+
+  if (action === "delete") {
+    const task = find(body.id);
+    if (!task) return new Response("task not found", { status: 404 });
+    const next = tasks.filter((t) => t.id !== task.id);
+    await saveTasks(env, next);
+    await env.STATE.delete("board_snapshot_cache");
+    return Response.json({ ok: true });
+  }
+
+  const task = find(body.id);
+  if (!task) return new Response("task not found", { status: 404 });
+
+  if (action === "move") {
+    const status =
+      body.status === "do_next"
+        ? "backlog"
+        : ["backlog", "in_progress", "done"].includes(body.status)
+          ? body.status
+          : task.status;
+    task.status = status;
+    task.do_next = status === "backlog" ? body.status === "do_next" || body.do_next === true : false;
+    if (body.lane) task.lane = String(body.lane);
+    if (task.do_next) {
+      for (const other of tasks) {
+        if (other.id !== task.id && other.lane === task.lane) other.do_next = false;
+      }
+    }
+    task.order = Number.isFinite(Number(body.order)) ? Number(body.order) : Date.now();
+    task.updated_at = nowIso();
+    await save();
+    return Response.json({ ok: true, task });
+  }
+
+  if (action === "priority") {
+    task.priority = ["P0", "P1", "P2"].includes(body.priority) ? body.priority : task.priority;
+    task.updated_at = nowIso();
+    await save();
+    return Response.json({ ok: true, task });
+  }
+
+  if (action === "assign") {
+    task.lane = String(body.lane || "unassigned");
+    task.updated_at = nowIso();
+    await save();
+    return Response.json({ ok: true, task });
+  }
+
+  if (action === "update") {
+    if (body.title != null) task.title = String(body.title).slice(0, 6000);
+    if (body.notes != null) task.notes = String(body.notes).slice(0, 6000);
+    task.updated_at = nowIso();
+    await save();
+    return Response.json({ ok: true, task });
+  }
+
+  if (action === "done") {
+    task.status = "done";
+    task.do_next = false;
+    task.completed_at = nowIso();
+    task.updated_at = nowIso();
+    await save();
+    return Response.json({ ok: true, task });
+  }
+
+  if (action === "push") {
+    if (task.status === "done") return new Response("task is done", { status: 400 });
+    const targetId =
+      task.lane === "streaming"
+        ? TARGETS.find((t) => t.lane === "streaming").id
+        : task.lane === "extraction"
+          ? TARGETS.find((t) => t.lane === "extraction").id
+          : task.lane === "manager" || task.lane === "auto"
+            ? MANAGER_ID
+            : null;
+    if (!targetId) return new Response("assign task to a chat first", { status: 400 });
+    const text =
+      `🎛️ BOARD TASK \`${task.id}\` · ${task.priority} · ${task.lane}\n` +
+      `**${task.title}**\n` +
+      (task.notes ? `${task.notes}\n` : "") +
+      `Source: ${task.source}. Mark it in_progress and work it. Report when verified.`;
+    await sendConversation(env, targetId, text);
+    task.status = "in_progress";
+    task.do_next = false;
+    task.assigned_at = nowIso();
+    task.updated_at = nowIso();
+    await save();
+    return Response.json({ ok: true, task, target: task.lane });
+  }
+
+  if (action === "finding-to-task") {
+    const key = String(body.finding_key || "").trim();
+    if (!key) return new Response("finding_key required", { status: 400 });
+    const finding = await kvGet(env, `finding:${key}`, null);
+    if (!finding) return new Response("finding not found", { status: 404 });
+    const task = normalizeBoardTask({
+      id: crypto.randomUUID().slice(0, 8),
+      title: `[INV ${finding.severity || "P2"}] ${finding.title}`.slice(0, 6000),
+      status: "backlog",
+      priority: ["P0", "P1", "P2"].includes(finding.severity) ? finding.severity : "P2",
+      lane: ["streaming", "extraction", "manager"].includes(finding.lane)
+        ? finding.lane
+        : "extraction",
+      source: "investigator",
+      do_next: false,
+      notes: [
+        finding.expected_v1 ? `v1: ${finding.expected_v1}` : "",
+        finding.actual_v2 ? `v2: ${finding.actual_v2}` : "",
+        finding.repro ? `Repro: ${finding.repro}` : "",
+        finding.suggested_fix ? `Fix: ${finding.suggested_fix}` : "",
+        finding.evidence?.length ? `Evidence: ${finding.evidence.join(", ")}` : "",
+        `finding_key: ${key}`,
+      ]
+        .filter(Boolean)
+        .join("\n")
+        .slice(0, 6000),
+      finding_key: key,
+      order: Date.now(),
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    });
+    tasks.push(task);
+    finding.status = "ack";
+    finding.task_id = task.id;
+    finding.updated_at = nowIso();
+    await kvPut(env, `finding:${key}`, finding);
+    await save();
+    return Response.json({ ok: true, task });
+  }
+
+  return new Response("unknown action", { status: 400 });
+}
+
 async function handleTasks(request, env) {
   if (request.method === "GET") {
     return Response.json({ ok: true, tasks: await getTasks(env) });
@@ -2782,6 +3147,18 @@ export default {
       if (!isManager) return new Response("forbidden", { status: 403 });
       return handleFindingsAck(request, env);
     }
+    if (url.pathname === "/board") {
+      return new Response(BOARD_HTML, {
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+    const boardKey =
+      request.headers.get("X-Board-Key") || url.searchParams.get("key");
+    const isBoard = !!(env.BOARD_KEY && boardKey === env.BOARD_KEY);
+    if (url.pathname === "/api/board") {
+      if (!isBoard) return new Response("forbidden", { status: 403 });
+      return handleBoard(request, env);
+    }
 
     const debugAction =
       url.searchParams.get("run") === "1" ||
@@ -2873,3 +3250,454 @@ export default {
     return new Response("cloudhub-discord-bridge ok");
   },
 };
+
+const BOARD_HTML = String.raw`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloudHub Control</title>
+<style>
+:root{
+  --bg:#070a12; --panel:rgba(18,24,38,.78); --panel2:rgba(25,33,52,.86);
+  --line:rgba(148,163,184,.16); --text:#e8eefc; --muted:#93a4c3;
+  --blue:#5b8cff; --cyan:#55d6ff; --green:#37d67a; --amber:#ffc857; --red:#ff5d6c;
+  --p0:#ff5d6c; --p1:#ffc857; --p2:#8fa6c9;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+  background:
+    radial-gradient(1100px 700px at 12% -10%, rgba(91,140,255,.22), transparent 60%),
+    radial-gradient(900px 600px at 95% 0%, rgba(85,214,255,.12), transparent 55%),
+    radial-gradient(900px 700px at 50% 110%, rgba(120,90,255,.10), transparent 60%),
+    var(--bg);
+}
+button,input,select,textarea{font:inherit}
+button{cursor:pointer}
+header{
+  position:sticky; top:0; z-index:20; display:flex; align-items:center; gap:14px;
+  padding:16px 22px; border-bottom:1px solid var(--line);
+  background:rgba(7,10,18,.78); backdrop-filter:blur(18px);
+}
+.brand{display:flex; align-items:center; gap:10px; font-weight:800; letter-spacing:.2px}
+.brand .cloud{font-size:24px}
+.brand small{display:block; color:var(--muted); font-weight:500; font-size:11px; letter-spacing:.08em; text-transform:uppercase}
+.live{display:flex; align-items:center; gap:7px; color:var(--muted); font-size:12px}
+.dot{width:8px; height:8px; border-radius:50%; background:var(--green); box-shadow:0 0 14px rgba(55,214,122,.8)}
+.dot.bad{background:var(--red); box-shadow:0 0 14px rgba(255,93,108,.8)}
+.spacer{flex:1}
+.btn{
+  border:1px solid var(--line); background:rgba(255,255,255,.04); color:var(--text);
+  border-radius:11px; padding:9px 13px; font-weight:650; font-size:13px; transition:.15s;
+}
+.btn:hover{background:rgba(255,255,255,.09); transform:translateY(-1px)}
+.btn.primary{background:linear-gradient(135deg,var(--blue),#7a5cff); border-color:transparent; box-shadow:0 8px 24px rgba(91,140,255,.28)}
+.btn.small{padding:6px 9px; font-size:11px; border-radius:8px}
+main{padding:18px 22px 40px; max-width:2200px; margin:0 auto}
+.stats{display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin-bottom:14px}
+.stat{
+  border:1px solid var(--line); background:linear-gradient(180deg,var(--panel2),var(--panel));
+  border-radius:14px; padding:12px 13px; min-height:74px; box-shadow:0 10px 30px rgba(0,0,0,.18);
+}
+.stat .k{font-size:10px; text-transform:uppercase; letter-spacing:.12em; color:var(--muted); font-weight:800}
+.stat .v{font-size:20px; font-weight:850; margin-top:5px; letter-spacing:-.02em}
+.stat .s{font-size:11px; color:var(--muted); margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.toolbar{display:flex; align-items:center; gap:9px; flex-wrap:wrap; margin:8px 0 14px}
+.toolbar select,.toolbar input{
+  background:rgba(255,255,255,.04); color:var(--text); border:1px solid var(--line);
+  border-radius:10px; padding:9px 11px; outline:none; font-size:12px;
+}
+.toolbar input{min-width:240px}
+.toolbar .hint{color:var(--muted); font-size:11px; margin-left:auto}
+.board{display:flex; flex-direction:column; gap:14px; overflow-x:auto; padding-bottom:10px}
+.lane{
+  min-width:1200px; border:1px solid var(--line); border-radius:18px;
+  background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.012));
+  box-shadow:0 18px 50px rgba(0,0,0,.2); overflow:hidden;
+}
+.lane-head{display:flex; align-items:center; gap:10px; padding:12px 14px; border-bottom:1px solid var(--line); background:rgba(255,255,255,.02)}
+.lane-title{font-weight:850; font-size:14px}
+.lane-meta{color:var(--muted); font-size:11px; display:flex; gap:12px; align-items:center; flex-wrap:wrap}
+.badge{border:1px solid var(--line); border-radius:999px; padding:3px 8px; font-size:10px; font-weight:750; color:var(--muted); background:rgba(255,255,255,.03)}
+.badge.ok{color:var(--green); border-color:rgba(55,214,122,.3)}
+.badge.bad{color:var(--red); border-color:rgba(255,93,108,.3)}
+.cols{display:grid; grid-template-columns:repeat(4,minmax(270px,1fr)); gap:10px; padding:10px}
+.col{min-height:150px; border:1px dashed rgba(148,163,184,.18); border-radius:14px; background:rgba(0,0,0,.12); padding:8px; transition:.15s}
+.col.over{border-color:rgba(91,140,255,.7); background:rgba(91,140,255,.08)}
+.col-head{display:flex; align-items:center; justify-content:space-between; padding:2px 4px 8px; color:var(--muted); font-size:10px; font-weight:850; text-transform:uppercase; letter-spacing:.12em}
+.col-head b{color:var(--text); font-size:11px}
+.card{
+  border:1px solid var(--line); background:linear-gradient(180deg,rgba(32,42,66,.92),rgba(18,25,40,.94));
+  border-radius:13px; padding:10px; margin-bottom:8px; cursor:grab; box-shadow:0 8px 24px rgba(0,0,0,.22);
+  transition:.12s; position:relative;
+}
+.card:hover{border-color:rgba(91,140,255,.5); transform:translateY(-1px)}
+.card.dragging{opacity:.45}
+.card.p0{border-left:3px solid var(--p0)}
+.card.p1{border-left:3px solid var(--p1)}
+.card.p2{border-left:3px solid var(--p2)}
+.card.done{opacity:.55}
+.card-top{display:flex; align-items:center; gap:6px; margin-bottom:6px}
+.pill{font-size:9px; font-weight:900; letter-spacing:.08em; border-radius:6px; padding:2px 5px}
+.pill.P0{background:rgba(255,93,108,.16); color:var(--p0)}
+.pill.P1{background:rgba(255,200,87,.16); color:var(--p1)}
+.pill.P2{background:rgba(143,166,201,.16); color:var(--p2)}
+.src{font-size:10px; color:var(--muted); margin-left:auto}
+.age{font-size:10px; color:var(--muted)}
+.card .title{font-size:12.5px; line-height:1.35; font-weight:720; word-break:break-word}
+.card .meta{font-size:10px; color:var(--muted); margin-top:5px; display:flex; gap:6px; flex-wrap:wrap}
+.card .notes{font-size:10.5px; color:#b8c6df; margin-top:6px; line-height:1.35; max-height:46px; overflow:hidden}
+.card .actions{display:flex; gap:4px; flex-wrap:wrap; margin-top:8px}
+.card .actions button{
+  border:1px solid var(--line); background:rgba(255,255,255,.04); color:var(--muted);
+  border-radius:7px; padding:4px 6px; font-size:10px; font-weight:800;
+}
+.card .actions button:hover{color:var(--text); border-color:rgba(91,140,255,.5)}
+.card .actions button.on{color:var(--amber); border-color:rgba(255,200,87,.45); background:rgba(255,200,87,.1)}
+.card .actions button.push{color:var(--cyan)}
+.card .actions button.done{color:var(--green)}
+.card .actions button.del{color:var(--red)}
+.empty{color:var(--muted); font-size:11px; padding:8px; text-align:center}
+.panel{
+  position:fixed; top:0; right:0; height:100vh; width:min(420px,92vw); z-index:40;
+  background:rgba(10,14,24,.97); border-left:1px solid var(--line); box-shadow:-20px 0 60px rgba(0,0,0,.45);
+  transform:translateX(105%); transition:.22s; display:flex; flex-direction:column;
+}
+.panel.open{transform:none}
+.panel-head{display:flex; align-items:center; gap:10px; padding:15px; border-bottom:1px solid var(--line); font-weight:850}
+.panel-body{overflow:auto; padding:12px}
+.finding{border:1px solid var(--line); border-radius:11px; padding:10px; margin-bottom:8px; background:rgba(255,255,255,.025)}
+.finding .ft{font-size:12px; font-weight:750; line-height:1.35}
+.finding .fm{font-size:10px; color:var(--muted); margin-top:4px}
+.finding .fa{display:flex; gap:6px; margin-top:7px}
+.gate{
+  position:fixed; inset:0; z-index:60; display:none; align-items:center; justify-content:center;
+  background:rgba(5,8,14,.86); backdrop-filter:blur(10px); padding:20px;
+}
+.gate.show{display:flex}
+.gate-box{width:min(420px,92vw); border:1px solid var(--line); border-radius:18px; background:var(--panel2); padding:22px; box-shadow:0 30px 80px rgba(0,0,0,.5)}
+.gate-box h2{margin:0 0 6px; font-size:19px}
+.gate-box p{margin:0 0 14px; color:var(--muted); font-size:12px; line-height:1.5}
+.gate-box input{width:100%; background:rgba(0,0,0,.25); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:11px; outline:none}
+.gate-box .btn{width:100%; margin-top:10px}
+dialog{border:1px solid var(--line); border-radius:18px; background:var(--panel2); color:var(--text); padding:0; width:min(520px,94vw); box-shadow:0 30px 90px rgba(0,0,0,.6)}
+dialog::backdrop{background:rgba(0,0,0,.65); backdrop-filter:blur(4px)}
+.dlg{padding:18px}
+.dlg h2{margin:0 0 12px; font-size:18px}
+.dlg label{display:block; color:var(--muted); font-size:10px; font-weight:850; text-transform:uppercase; letter-spacing:.1em; margin:10px 0 5px}
+.dlg input,.dlg select,.dlg textarea{width:100%; background:rgba(0,0,0,.22); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:10px; outline:none}
+.dlg textarea{min-height:92px; resize:vertical}
+.dlg .row{display:grid; grid-template-columns:1fr 1fr; gap:10px}
+.dlg .actions{display:flex; justify-content:flex-end; gap:8px; margin-top:16px}
+.toast{
+  position:fixed; bottom:18px; left:50%; transform:translate(-50%,20px); z-index:70; opacity:0;
+  background:rgba(16,22,36,.96); border:1px solid var(--line); color:var(--text);
+  padding:10px 14px; border-radius:11px; font-size:12px; transition:.2s; pointer-events:none;
+}
+.toast.show{opacity:1; transform:translate(-50%,0)}
+.section-head{display:flex; align-items:center; gap:10px; margin:24px 0 10px}
+.section-head h2{margin:0; font-size:15px; letter-spacing:-.01em}
+.section-head .hint{margin-left:auto; color:var(--muted); font-size:11px}
+.channels{display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:8px}
+.channel{
+  display:block; text-decoration:none; color:var(--text); border:1px solid var(--line);
+  background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.012));
+  border-radius:12px; padding:10px 11px; min-height:78px; transition:.15s;
+}
+.channel:hover{border-color:rgba(91,140,255,.5); transform:translateY(-1px)}
+.ch-name{font-size:12px; font-weight:800; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.ch-last{font-size:10.5px; color:#b8c6df; line-height:1.35; margin-top:5px; max-height:30px; overflow:hidden}
+.ch-time{font-size:10px; color:var(--muted); margin-top:5px}
+.feed{margin-top:10px; border:1px solid var(--line); border-radius:14px; overflow:hidden; background:rgba(0,0,0,.12)}
+.msg{padding:10px 12px; border-bottom:1px solid var(--line)}
+.msg:last-child{border-bottom:0}
+.msg-top{display:flex; align-items:center; gap:7px; flex-wrap:wrap}
+.ch-badge{font-size:9px; font-weight:850; border:1px solid var(--line); border-radius:6px; padding:2px 5px; color:var(--muted); background:rgba(255,255,255,.03)}
+.msg-author{font-size:11px; font-weight:750; color:var(--text)}
+.msg-time{font-size:10px; color:var(--muted); margin-left:auto}
+.msg-body{font-size:11.5px; color:#c8d5eb; line-height:1.4; margin-top:4px; white-space:pre-wrap; word-break:break-word}
+@media(max-width:1200px){.stats{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:700px){header{padding:12px} main{padding:12px} .stats{grid-template-columns:repeat(2,1fr)} .toolbar input{min-width:0; flex:1} .lane{min-width:980px}}
+</style>
+</head>
+<body>
+<div id="keyGate" class="gate">
+  <div class="gate-box">
+    <h2>☁️ CloudHub Control</h2>
+    <p>Enter the board key to load the live queue, chats, and server stats.</p>
+    <input id="keyInput" type="password" placeholder="Board key" autocomplete="current-password">
+    <button class="btn primary" id="keySubmit">Unlock board</button>
+  </div>
+</div>
+
+<header>
+  <div class="brand"><span class="cloud">☁️</span><span>CloudHub Control<small>queue · chats · live stats</small></span></div>
+  <div class="live"><span id="liveDot" class="dot"></span><span id="liveText">connecting</span></div>
+  <div class="spacer"></div>
+  <button class="btn small" id="findingsBtn">🔎 Findings <span id="findingCount">0</span></button>
+  <button class="btn small" id="refreshBtn">↻ Refresh</button>
+  <button class="btn primary" id="addBtn">+ Task</button>
+</header>
+
+<main>
+  <section id="stats" class="stats"></section>
+  <section class="toolbar">
+    <select id="laneFilter"><option value="all">All lanes</option><option value="streaming">🎬 Streaming</option><option value="extraction">🧪 Extraction</option><option value="manager">🧠 Manager</option><option value="auto">🤖 Auto</option><option value="unassigned">Unassigned</option></select>
+    <select id="priorityFilter"><option value="all">All priorities</option><option value="P0">P0</option><option value="P1">P1</option><option value="P2">P2</option></select>
+    <select id="sourceFilter"><option value="all">All sources</option><option value="user">👤 User</option><option value="manager">🧠 Manager</option><option value="investigator">🔎 Investigator</option><option value="board">🎛️ Board</option></select>
+    <input id="search" placeholder="Search tasks…">
+    <span class="hint" id="lastUpdated">last updated —</span>
+  </section>
+  <section id="board" class="board"></section>
+  <section class="section-head"><h2>🛰️ UptimeRobot</h2><span id="uptimeUpdated" class="hint"></span></section>
+  <div id="uptimeList" class="channels"></div>
+  <section class="section-head"><h2>📡 Discord live</h2><span id="discordUpdated" class="hint"></span></section>
+  <div id="discordChannels" class="channels"></div>
+  <div id="discordFeed" class="feed"></div>
+</main>
+
+<aside id="findingsPanel" class="panel">
+  <div class="panel-head"><span>🔎 Investigator findings</span><span class="spacer"></span><button class="btn small" id="closeFindings">✕</button></div>
+  <div class="panel-body" id="findingsList"></div>
+</aside>
+
+<dialog id="addDialog">
+  <form method="dialog" class="dlg" id="addForm">
+    <h2>Add task</h2>
+    <label for="newTitle">Title</label>
+    <input id="newTitle" required maxlength="6000" placeholder="What needs doing?">
+    <div class="row">
+      <div><label for="newLane">Chat / lane</label><select id="newLane"><option value="extraction">🧪 Extraction</option><option value="streaming">🎬 Streaming</option><option value="manager">🧠 Manager</option><option value="auto">🤖 Auto</option><option value="unassigned">Unassigned</option></select></div>
+      <div><label for="newPriority">Priority</label><select id="newPriority"><option>P1</option><option>P0</option><option>P2</option></select></div>
+    </div>
+    <label for="newNotes">Notes / acceptance</label>
+    <textarea id="newNotes" placeholder="Optional context, acceptance criteria, links…"></textarea>
+    <div class="actions"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" id="createTask" value="default">Create task</button></div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(function(){
+  'use strict';
+  var KEY_STORE = 'cloudhub_board_key';
+  var params = new URLSearchParams(location.search);
+  var state = { key: params.get('key') || localStorage.getItem(KEY_STORE) || '', data: null, dragging: false, filters: { lane: 'all', priority: 'all', source: 'all', q: '' } };
+  if (state.key) localStorage.setItem(KEY_STORE, state.key);
+
+  function $(id){ return document.getElementById(id); }
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function age(iso){ if(!iso) return '?'; var s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000); if(s < 60) return Math.floor(s) + 's'; if(s < 3600) return Math.floor(s/60) + 'm'; if(s < 86400) return Math.floor(s/3600) + 'h'; return Math.floor(s/86400) + 'd'; }
+  function et(iso){ if(!iso) return '?'; try { return new Date(iso).toLocaleString('en-US',{timeZone:'America/New_York',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true}); } catch(e){ return iso; } }
+  function pRank(p){ return p === 'P0' ? 0 : p === 'P1' ? 1 : 2; }
+  function laneLabel(l){ return { streaming:'🎬 Streaming', extraction:'🧪 Extraction', manager:'🧠 Manager', auto:'🤖 Auto', unassigned:'Unassigned' }[l] || l; }
+  function srcIcon(s){ return { user:'👤', manager:'🧠', investigator:'🔎', board:'🎛️', auto:'🤖' }[s] || '•'; }
+  function toast(msg){ var t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._t); t._t = setTimeout(function(){ t.classList.remove('show'); }, 2600); }
+  function showGate(){ $('keyGate').classList.add('show'); setTimeout(function(){ $('keyInput').focus(); }, 50); }
+
+  function api(path, opts){
+    opts = opts || {};
+    opts.headers = opts.headers || {};
+    if (state.key) opts.headers['X-Board-Key'] = state.key;
+    return fetch(path, opts).then(function(r){
+      if (r.status === 403) { showGate(); throw new Error('Board key rejected'); }
+      if (!r.ok) return r.text().then(function(t){ throw new Error(t || ('HTTP ' + r.status)); });
+      return r.json();
+    });
+  }
+
+  function load(){
+    return api('/api/board').then(function(d){ state.data = d; render(); }).catch(function(e){ toast(e.message); });
+  }
+
+  function renderStats(){
+    var d = state.data; if(!d) return;
+    var s = d.stats || {}, t = s.tasks || {}, f = s.findings || {}, h = s.health || {}, sb = s.supabase || {};
+    var chats = d.chats || {};
+    var rows = [];
+    rows.push(stat('Worker', h.ok ? 'UP' : 'DOWN', (h.age_seconds != null ? Math.round(h.age_seconds) + 's ago' : 'no heartbeat') + ' · ' + (h.heartbeat_et || ''), h.ok ? 'ok' : 'bad'));
+    rows.push(stat('Tasks', String(t.total || 0), (t.in_progress || 0) + ' in progress · ' + (t.backlog || 0) + ' backlog · ' + (t.done || 0) + ' done', ''));
+    rows.push(stat('Do Next', String(t.do_next || 0), 'P0 ' + (t.P0 || 0) + ' · P1 ' + (t.P1 || 0) + ' · P2 ' + (t.P2 || 0), ''));
+    rows.push(stat('Findings', String(f.total || 0), (f.open || 0) + ' open · ' + (f.ack || 0) + ' ack · ' + (f.done || 0) + ' done', ''));
+    var u = d.uptime || [];
+    var down = u.filter(function(m){ return !m.up; }).length;
+    rows.push(stat('UptimeRobot', u.length ? (down ? down + ' DOWN' : 'ALL UP') : '—', u.length ? u.map(function(m){ return (m.up ? '🟢' : '🔴') + m.name; }).slice(0,3).join(' · ') : 'no monitors', down ? 'bad' : 'ok'));
+    rows.push(stat('Supabase', sb.db_pretty || '?', 'storage ' + (sb.storage_pretty || '?') + ' · ' + (sb.objects || 0) + ' objects', ''));
+    var active = [];
+    Object.keys(chats).forEach(function(k){ var c = chats[k]; active.push((c.label || k) + ' ' + (c.execution_status || '?') + (c.context_pct != null ? ' ' + c.context_pct + '%' : '')); });
+    rows.push(stat('Chats', String(Object.keys(chats).length), active.join(' · '), ''));
+    $('stats').innerHTML = rows.join('');
+    $('liveDot').className = 'dot' + (h.ok ? '' : ' bad');
+    $('liveText').textContent = h.ok ? 'live · ' + (h.heartbeat_et || '') : 'worker offline';
+    $('lastUpdated').textContent = 'last updated ' + et(d.now);
+    $('findingCount').textContent = String(f.open || 0);
+  }
+
+  function stat(k, v, sub, cls){
+    return '<div class="stat"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div><div class="s">' + esc(sub || '') + '</div></div>';
+  }
+
+  function taskMatches(t){
+    var f = state.filters;
+    if (f.lane !== 'all' && t.lane !== f.lane) return false;
+    if (f.priority !== 'all' && t.priority !== f.priority) return false;
+    if (f.source !== 'all' && t.source !== f.source) return false;
+    if (f.q && (String(t.title || '') + ' ' + String(t.notes || '') + ' ' + String(t.id || '')).toLowerCase().indexOf(f.q.toLowerCase()) === -1) return false;
+    return true;
+  }
+
+  function renderCard(t){
+    var cls = 'card ' + String(t.priority || 'P2').toLowerCase() + (t.status === 'done' ? ' done' : '');
+    var notes = String(t.notes || '').replace(/\s+/g, ' ').slice(0, 150);
+    return '<article class="' + cls + '" draggable="true" data-id="' + esc(t.id) + '">' +
+      '<div class="card-top"><span class="pill ' + esc(t.priority) + '">' + esc(t.priority) + '</span>' +
+      '<span class="src">' + srcIcon(t.source) + ' ' + esc(t.source) + '</span><span class="age">' + age(t.updated_at) + '</span></div>' +
+      '<div class="title">' + esc(t.title) + '</div>' +
+      '<div class="meta"><span>' + esc(t.id) + '</span><span>' + esc(laneLabel(t.lane)) + '</span><span>' + et(t.updated_at) + '</span></div>' +
+      (notes ? '<div class="notes">' + esc(notes) + '</div>' : '') +
+      '<div class="actions">' +
+        '<button data-act="p0" data-id="' + esc(t.id) + '">P0</button>' +
+        '<button data-act="p1" data-id="' + esc(t.id) + '">P1</button>' +
+        '<button data-act="p2" data-id="' + esc(t.id) + '">P2</button>' +
+        '<button data-act="next" data-id="' + esc(t.id) + '" class="' + (t.do_next ? 'on' : '') + '">★</button>' +
+        '<button data-act="push" data-id="' + esc(t.id) + '" class="push">🚀</button>' +
+        '<button data-act="done" data-id="' + esc(t.id) + '" class="done">✓</button>' +
+        '<button data-act="edit" data-id="' + esc(t.id) + '">✎</button>' +
+        '<button data-act="del" data-id="' + esc(t.id) + '" class="del">🗑</button>' +
+      '</div></article>';
+  }
+
+  function renderBoard(){
+    var d = state.data; if(!d) return;
+    var lanes = ['streaming','extraction','manager','auto','unassigned'];
+    var cols = [ { key:'do_next', label:'Do Next' }, { key:'backlog', label:'Backlog' }, { key:'in_progress', label:'In Progress' }, { key:'done', label:'Done' } ];
+    var chats = d.chats || {};
+    var html = '';
+    lanes.forEach(function(lane){
+      var tasks = (d.tasks || []).filter(function(t){ return t.lane === lane && taskMatches(t); });
+      var chat = chats[lane === 'unassigned' ? 'manager' : lane] || {};
+      html += '<section class="lane"><div class="lane-head"><span class="lane-title">' + laneLabel(lane) + '</span>' +
+        '<span class="lane-meta"><span class="badge ' + (chat.execution_status === 'running' ? 'ok' : '') + '">' + esc(chat.execution_status || 'no chat') + '</span>' +
+        '<span>' + (chat.context_pct != null ? chat.context_pct + '% ctx' : '') + '</span>' +
+        '<span>updated ' + age(chat.updated_at) + ' ago</span></span></div><div class="cols">';
+      cols.forEach(function(col){
+        var list = tasks.filter(function(t){
+          if (col.key === 'do_next') return t.status === 'backlog' && t.do_next;
+          if (col.key === 'backlog') return t.status === 'backlog' && !t.do_next;
+          if (col.key === 'in_progress') return t.status === 'in_progress';
+          return t.status === 'done';
+        }).sort(function(a,b){ var r = pRank(a.priority) - pRank(b.priority); if(r) return r; return Number(a.order || 0) - Number(b.order || 0); });
+        html += '<div class="col" data-lane="' + lane + '" data-col="' + col.key + '"><div class="col-head"><span>' + col.label + '</span><b>' + list.length + '</b></div>' +
+          (list.length ? list.map(renderCard).join('') : '<div class="empty">Drop a card here</div>') + '</div>';
+      });
+      html += '</div></section>';
+    });
+    $('board').innerHTML = html;
+  }
+
+  function renderFindings(){
+    var d = state.data; if(!d) return;
+    var list = (d.findings || []).filter(function(f){ return f.status === 'open' || f.status === 'ack'; }).sort(function(a,b){ return pRank(a.severity) - pRank(b.severity); });
+    $('findingsList').innerHTML = list.length ? list.map(function(f){
+      return '<div class="finding"><div class="ft">' + esc(f.severity) + ' · ' + esc(f.lane || '?') + ' — ' + esc(f.title) + '</div>' +
+        '<div class="fm">' + esc(f.page || '') + ' · ' + esc(f.viewport || '') + ' · ' + esc(f.state || '') + ' · ' + esc(f.status || '') + '</div>' +
+        '<div class="fa"><button class="btn small" data-finding="' + esc(f.finding_key) + '">Create task</button><span class="badge">' + esc(f.classification || '') + '</span></div></div>';
+    }).join('') : '<div class="empty">No open findings</div>';
+  }
+
+  function renderUptime(){
+    var d = state.data; if(!d) return;
+    var u = d.uptime || [];
+    $('uptimeUpdated').textContent = u.length ? u.length + ' monitors' : '';
+    $('uptimeList').innerHTML = u.length ? u.map(function(m){
+      return '<a class="channel" href="' + esc(m.url || '#') + '" target="_blank" rel="noreferrer"><div class="ch-name">' + (m.up ? '🟢' : '🔴') + ' ' + esc(m.name) + '</div><div class="ch-last">' + (m.up ? 'UP' : 'DOWN') + (m.uptime != null ? ' · ' + esc(m.uptime) + '% uptime' : '') + (m.response_ms != null ? ' · ' + esc(m.response_ms) + 'ms' : '') + '</div></a>';
+    }).join('') : '<div class="empty">No UptimeRobot monitors cached yet</div>';
+  }
+
+  function renderDiscord(){
+    var d = state.data; if(!d) return;
+    var disc = d.discord || {}, chans = disc.channels || [], feed = disc.recent || [];
+    $('discordUpdated').textContent = disc.at ? 'updated ' + et(disc.at) : '';
+    $('discordChannels').innerHTML = chans.length ? chans.map(function(c){
+      return '<a class="channel" href="' + esc(c.url || '#') + '" target="_blank" rel="noreferrer"><div class="ch-name">' + esc(c.name) + '</div><div class="ch-last">' + esc(c.last_message || 'no messages') + '</div><div class="ch-time">' + esc(c.last_at ? et(c.last_at) : '') + '</div></a>';
+    }).join('') : '<div class="empty">No channels</div>';
+    $('discordFeed').innerHTML = feed.length ? feed.map(function(m){
+      return '<div class="msg"><div class="msg-top"><span class="ch-badge">' + esc(m.channel) + '</span><span class="msg-author">' + esc(m.author) + '</span><span class="msg-time">' + et(m.at) + '</span></div><div class="msg-body">' + esc(m.content) + '</div></div>';
+    }).join('') : '<div class="empty">No recent messages</div>';
+  }
+
+  function render(){ renderStats(); renderBoard(); renderFindings(); renderUptime(); renderDiscord(); }
+
+  function findTask(id){ return (state.data && state.data.tasks || []).find(function(t){ return t.id === id; }); }
+  function post(body){ return api('/api/board', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) }); }
+
+  document.addEventListener('click', function(e){
+    var b = e.target.closest('[data-act]');
+    if (b) {
+      var id = b.getAttribute('data-id'), act = b.getAttribute('data-act'), t = findTask(id);
+      if (!t) return;
+      var body = { id: id };
+      if (act === 'p0' || act === 'p1' || act === 'p2') { body.action = 'priority'; body.priority = act.toUpperCase(); }
+      else if (act === 'next') { body.action = 'move'; body.status = t.do_next ? 'backlog' : 'do_next'; body.do_next = !t.do_next; }
+      else if (act === 'push') { body.action = 'push'; }
+      else if (act === 'done') { body.action = 'done'; }
+      else if (act === 'edit') {
+        var title = prompt('Task title', t.title); if (title == null) return;
+        var notes = prompt('Notes / acceptance', t.notes || ''); if (notes == null) notes = t.notes || '';
+        body.action = 'update'; body.title = title; body.notes = notes;
+      } else if (act === 'del') {
+        if (!confirm('Delete task ' + id + '?')) return;
+        body.action = 'delete';
+      }
+      post(body).then(function(){ load(); }).catch(function(err){ toast(err.message); });
+      return;
+    }
+    var f = e.target.closest('[data-finding]');
+    if (f) { post({ action:'finding-to-task', finding_key:f.getAttribute('data-finding') }).then(function(){ toast('Task created'); load(); }).catch(function(err){ toast(err.message); }); }
+  });
+
+  document.addEventListener('dragstart', function(e){
+    var card = e.target.closest('.card'); if (!card) return;
+    state.dragging = true; card.classList.add('dragging');
+    e.dataTransfer.setData('text/plain', card.getAttribute('data-id'));
+    e.dataTransfer.effectAllowed = 'move';
+  });
+  document.addEventListener('dragend', function(e){ state.dragging = false; var c=e.target.closest('.card'); if(c)c.classList.remove('dragging'); document.querySelectorAll('.col.over').forEach(function(x){x.classList.remove('over');}); });
+  document.addEventListener('dragover', function(e){ var col=e.target.closest('.col'); if(!col) return; e.preventDefault(); col.classList.add('over'); });
+  document.addEventListener('dragleave', function(e){ var col=e.target.closest('.col'); if(col && !col.contains(e.relatedTarget)) col.classList.remove('over'); });
+  document.addEventListener('drop', function(e){
+    var col = e.target.closest('.col'); if (!col) return;
+    e.preventDefault(); col.classList.remove('over');
+    var id = e.dataTransfer.getData('text/plain'); var lane = col.getAttribute('data-lane'); var c = col.getAttribute('data-col');
+    var body = { action:'move', id:id, lane:lane, status:c === 'do_next' ? 'backlog' : c, do_next:c === 'do_next' };
+    post(body).then(function(){ load(); }).catch(function(err){ toast(err.message); });
+  });
+
+  $('refreshBtn').onclick = function(){ load(); };
+  $('findingsBtn').onclick = function(){ $('findingsPanel').classList.toggle('open'); };
+  $('closeFindings').onclick = function(){ $('findingsPanel').classList.remove('open'); };
+  $('addBtn').onclick = function(){ $('addDialog').showModal(); };
+  $('createTask').onclick = function(e){
+    e.preventDefault();
+    var title = $('newTitle').value.trim(); if (!title) return;
+    post({ action:'add', title:title, lane:$('newLane').value, priority:$('newPriority').value, notes:$('newNotes').value })
+      .then(function(){ $('addDialog').close(); $('newTitle').value=''; $('newNotes').value=''; load(); })
+      .catch(function(err){ toast(err.message); });
+  };
+  $('laneFilter').onchange = function(){ state.filters.lane=this.value; renderBoard(); };
+  $('priorityFilter').onchange = function(){ state.filters.priority=this.value; renderBoard(); };
+  $('sourceFilter').onchange = function(){ state.filters.source=this.value; renderBoard(); };
+  $('search').oninput = function(){ state.filters.q=this.value; renderBoard(); };
+  $('keySubmit').onclick = function(){ var k=$('keyInput').value.trim(); if(!k) return; state.key=k; localStorage.setItem(KEY_STORE,k); $('keyGate').classList.remove('show'); load(); };
+  $('keyInput').addEventListener('keydown', function(e){ if(e.key==='Enter') $('keySubmit').click(); });
+
+  if (state.key) load(); else showGate();
+  setInterval(function(){ if (!document.hidden && !state.dragging) load(); }, 10000);
+})();
+</script>
+</body>
+</html>
+`;
