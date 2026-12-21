@@ -3028,7 +3028,9 @@ async function handleBoard(request, env) {
   }
 
   const task = find(body.id);
-  if (!task) return new Response("task not found", { status: 404 });
+  if (!task && action !== "finding-to-task") {
+    return new Response("task not found", { status: 404 });
+  }
 
   if (action === "move") {
     const status =
