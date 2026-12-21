@@ -1000,24 +1000,52 @@ async function chatWatchdog(env, force = false) {
         execution: exec,
         action: "none",
       };
-      if (sandbox === "PAUSED" || exec === "paused") {
+      const needsResume = sandbox === "PAUSED" || sandbox === "ERROR";
+      const needsRecovery = sandbox === "ERROR" || exec === "error";
+      if (needsResume || exec === "paused" || needsRecovery) {
         const sandboxId = info.sandbox_id || chat.id;
-        try {
-          await oh(env, "POST", `/api/v1/sandboxes/${sandboxId}/resume`, {});
-          result.action = "resumed";
-          await sendToChannel(
-            env,
-            "system",
-            `⏯️ Chat watchdog resumed **${chat.label}** — sandbox was paused.`,
-          );
-        } catch (e) {
-          result.action = "resume_failed";
-          result.error = String(e).slice(0, 240);
-          await sendAlertDiscord(
-            env,
-            `🚨 **Chat watchdog** could not resume **${chat.label}**\n${result.error}`,
-            GUARD_COMPONENTS,
-          );
+        if (needsResume || exec === "paused") {
+          try {
+            await oh(env, "POST", `/api/v1/sandboxes/${sandboxId}/resume`, {});
+            result.action = "resumed";
+            await sendToChannel(
+              env,
+              "system",
+              `⏯️ Chat watchdog resumed **${chat.label}** — sandbox was ${sandbox.toLowerCase()}.`,
+            );
+          } catch (e) {
+            result.action = "resume_failed";
+            result.error = String(e).slice(0, 240);
+            await sendAlertDiscord(
+              env,
+              `🚨 **Chat watchdog** could not resume **${chat.label}**\n${result.error}`,
+              GUARD_COMPONENTS,
+            );
+          }
+        }
+        if (needsRecovery && result.action !== "resume_failed") {
+          try {
+            await sendConversation(
+              env,
+              chat.id,
+              "Recovery run — your sandbox was resumed after an error. Check the repo state, continue the current task, update your board card (status, owner, acceptance, progress, blocker, links, updated_by), and verify before marking done. Do not restart from scratch. If blocked, tell the Manager.",
+            );
+            result.action =
+              result.action === "resumed" ? "resumed_and_recovered" : "recovered";
+            await sendToChannel(
+              env,
+              "system",
+              `🛠️ Chat watchdog started a recovery run for **${chat.label}** after an execution error.`,
+            );
+          } catch (e) {
+            result.action = "recovery_failed";
+            result.error = String(e).slice(0, 240);
+            await sendAlertDiscord(
+              env,
+              `🚨 **Chat watchdog** could not start recovery for **${chat.label}**\n${result.error}`,
+              GUARD_COMPONENTS,
+            );
+          }
         }
       } else if (sandbox === "MISSING") {
         result.action = "missing";
@@ -3947,7 +3975,7 @@ dialog::backdrop{background:rgba(0,0,0,.7)}
     Object.keys(chats).forEach(function(k){ var c = chats[k]; active.push((c.label || k) + ' ' + (c.execution_status || '?') + (c.context_pct != null ? ' ' + c.context_pct + '%' : '')); });
     rows.push(stat('Chats', String(Object.keys(chats).length), active.join(' · '), ''));
     var w = s.chat_watchdog || {};
-    var resumed = (w.results || []).filter(function(r){ return r.action === 'resumed'; }).length;
+    var resumed = (w.results || []).filter(function(r){ return ['resumed','resumed_and_recovered','recovered'].indexOf(r.action) !== -1; }).length;
     rows.push(stat('Watchdog', w.at ? 'OK' : '—', w.at ? 'last ' + et(w.at) + (resumed ? ' · resumed ' + resumed : '') : 'no check yet', ''));
     $('stats').innerHTML = rows.join('');
     $('liveDot').className = 'dot' + (h.ok ? '' : ' bad');
