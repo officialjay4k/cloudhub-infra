@@ -10,6 +10,7 @@ const DISCORD_API = "https://discord.com/api/v10";
 const OPENHANDS_API = "https://app.all-hands.dev";
 const MANAGER_ID = "1160c9e5b0fa4e7daa05e954ef7b72dd";
 const INVESTIGATOR_ID = "8647e6c51a364025bda7f0a7e4777555";
+const OVERSEER_ID = "d9d51c45ed8e43ceb53aa911968d2bf3";
 const TARGETS = [
   {
     id: "f9a06c3c45114d6aba75da5168376877",
@@ -27,6 +28,7 @@ const CHAT_TARGETS = [
   { id: TARGETS.find((t) => t.lane === "streaming").id, label: "Streaming" },
   { id: TARGETS.find((t) => t.lane === "extraction").id, label: "Extraction" },
   { id: INVESTIGATOR_ID, label: "Investigator" },
+  { id: OVERSEER_ID, label: "Overseer" },
 ];
 const GUARD_INTERVAL_MS = 5 * 60 * 1000;
 const AI_INTERVAL_MS = 15 * 60 * 1000;
@@ -2983,11 +2985,12 @@ async function boardSnapshot(env) {
   const findings = await getFindingsAll(env);
   const events = await getBoardEvents(env, 30);
   const rev = await boardRev(env);
-  const [manager, streaming, extraction, investigator] = await Promise.all([
+  const [manager, streaming, extraction, investigator, overseer] = await Promise.all([
     boardChat(env, MANAGER_ID, "Manager"),
     boardChat(env, TARGETS.find((t) => t.lane === "streaming").id, "Streaming"),
     boardChat(env, TARGETS.find((t) => t.lane === "extraction").id, "Extraction"),
     boardChat(env, INVESTIGATOR_ID, "Investigator"),
+    boardChat(env, OVERSEER_ID, "Overseer"),
   ]);
   const discord = await kvGet(env, "board_discord_cache", {
     at: null,
@@ -3048,7 +3051,7 @@ async function boardSnapshot(env) {
       supabase: audit,
       chat_watchdog: chatWatchdogState,
     },
-    chats: { manager, streaming, extraction, investigator },
+    chats: { manager, streaming, extraction, investigator, overseer },
   };
   return snap;
 }
