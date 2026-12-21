@@ -22,6 +22,12 @@ const TARGETS = [
     lane: "extraction",
   },
 ];
+const CHAT_TARGETS = [
+  { id: MANAGER_ID, label: "Manager" },
+  { id: TARGETS.find((t) => t.lane === "streaming").id, label: "Streaming" },
+  { id: TARGETS.find((t) => t.lane === "extraction").id, label: "Extraction" },
+  { id: INVESTIGATOR_ID, label: "Investigator" },
+];
 const GUARD_INTERVAL_MS = 5 * 60 * 1000;
 const AI_INTERVAL_MS = 15 * 60 * 1000;
 const INVESTIGATOR_INTERVAL_MS = 45 * 60 * 1000;
@@ -970,6 +976,70 @@ async function managerIsRunning(env) {
 
 async function ensureManagerSandbox(env) {
   await ensureSandboxAwake(env, MANAGER_ID);
+}
+
+async function chatWatchdog(env, force = false) {
+  if (!force) {
+    const lock = await env.STATE.get("chat_watchdog_lock");
+    if (lock && Date.now() - Date.parse(lock) < 55000) return null;
+  }
+  await env.STATE.put("chat_watchdog_lock", nowIso());
+  const results = [];
+  for (const chat of CHAT_TARGETS) {
+    try {
+      const data = await oh(env, "GET", `/api/v1/app-conversations?ids=${chat.id}`);
+      const info = (Array.isArray(data) ? data : data.items || [])[0] || {};
+      const sandbox = String(info.sandbox_status || "").toUpperCase();
+      const exec = String(info.execution_status || "").toLowerCase();
+      const result = {
+        id: chat.id,
+        label: chat.label,
+        sandbox,
+        execution: exec,
+        action: "none",
+      };
+      if (sandbox === "PAUSED" || exec === "paused") {
+        const sandboxId = info.sandbox_id || chat.id;
+        try {
+          await oh(env, "POST", `/api/v1/sandboxes/${sandboxId}/resume`, {});
+          result.action = "resumed";
+          await sendToChannel(
+            env,
+            "system",
+            `⏯️ Chat watchdog resumed **${chat.label}** — sandbox was paused.`,
+          );
+        } catch (e) {
+          result.action = "resume_failed";
+          result.error = String(e).slice(0, 240);
+          await sendAlertDiscord(
+            env,
+            `🚨 **Chat watchdog** could not resume **${chat.label}**\n${result.error}`,
+            GUARD_COMPONENTS,
+          );
+        }
+      } else if (sandbox === "MISSING") {
+        result.action = "missing";
+        await sendAlertDiscord(
+          env,
+          `🚨 **Chat watchdog** — **${chat.label}** sandbox is missing.`,
+          GUARD_COMPONENTS,
+        );
+      }
+      results.push(result);
+    } catch (e) {
+      results.push({
+        id: chat.id,
+        label: chat.label,
+        action: "check_failed",
+        error: String(e).slice(0, 240),
+      });
+    }
+  }
+  const state = { at: nowIso(), results };
+  await kvPut(env, "chat_watchdog_state", state);
+  await env.STATE.put("last_chat_watchdog_at", state.at);
+  await env.STATE.delete("chat_watchdog_lock");
+  return state;
 }
 
 async function targetInfos(env) {
@@ -2951,6 +3021,7 @@ async function boardSnapshot(env) {
   const hb = await env.STATE.get("last_heartbeat");
   const age = hb ? (Date.now() - Date.parse(hb)) / 1000 : null;
   const audit = await kvGet(env, "supabase_audit", null);
+  const chatWatchdogState = await kvGet(env, "chat_watchdog_state", null);
   const snap = {
     ok: true,
     now: nowIso(),
@@ -2975,6 +3046,7 @@ async function boardSnapshot(env) {
         last_digest_date: await env.STATE.get("last_digest_date"),
       },
       supabase: audit,
+      chat_watchdog: chatWatchdogState,
     },
     chats: { manager, streaming, extraction, investigator },
   };
@@ -3219,6 +3291,11 @@ export default {
       console.error("heartbeat:", e);
     }
     try {
+      await chatWatchdog(env);
+    } catch (e) {
+      console.error("chat watchdog:", e);
+    }
+    try {
       await handleDiscordReplies(env);
     } catch (e) {
       console.error("discord replies:", e);
@@ -3277,6 +3354,8 @@ export default {
           heartbeat: hb,
           heartbeat_et: hb ? etDateTime(hb) : null,
           age_seconds: age,
+          last_chat_watchdog_at: await env.STATE.get("last_chat_watchdog_at"),
+          chat_watchdog: await kvGet(env, "chat_watchdog_state", null),
         },
         { status: ok ? 200 : 500 },
       );
@@ -3486,6 +3565,7 @@ export default {
       url.searchParams.get("run") === "1" ||
       url.searchParams.get("guard") === "1" ||
       url.searchParams.get("ai") === "1" ||
+      url.searchParams.get("chatwatch") === "1" ||
       url.searchParams.get("investigator") === "1" ||
       url.searchParams.get("quota") === "1" ||
       url.searchParams.get("deploy") === "1" ||
@@ -3517,6 +3597,10 @@ export default {
     if (url.searchParams.get("ai") === "1") {
       await maybeRunAiCheck(env, true);
       return Response.json({ ok: true });
+    }
+    if (url.searchParams.get("chatwatch") === "1") {
+      const state = await chatWatchdog(env, true);
+      return Response.json({ ok: true, state });
     }
     if (url.searchParams.get("investigator") === "1") {
       await maybeRunInvestigatorCheck(env, true);
@@ -3859,6 +3943,9 @@ dialog::backdrop{background:rgba(0,0,0,.7)}
     var active = [];
     Object.keys(chats).forEach(function(k){ var c = chats[k]; active.push((c.label || k) + ' ' + (c.execution_status || '?') + (c.context_pct != null ? ' ' + c.context_pct + '%' : '')); });
     rows.push(stat('Chats', String(Object.keys(chats).length), active.join(' · '), ''));
+    var w = s.chat_watchdog || {};
+    var resumed = (w.results || []).filter(function(r){ return r.action === 'resumed'; }).length;
+    rows.push(stat('Watchdog', w.at ? 'OK' : '—', w.at ? 'last ' + et(w.at) + (resumed ? ' · resumed ' + resumed : '') : 'no check yet', ''));
     $('stats').innerHTML = rows.join('');
     $('liveDot').className = 'dot' + (h.ok ? '' : ' bad');
     $('liveText').textContent = h.ok ? 'live · ' + (h.heartbeat_et || '') : 'worker offline';
