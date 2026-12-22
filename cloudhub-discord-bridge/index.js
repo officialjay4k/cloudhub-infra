@@ -987,13 +987,6 @@ async function chatWatchdog(env, force = false) {
   }
   await env.STATE.put("chat_watchdog_lock", nowIso());
   const results = [];
-  const boardTasks = await getTasks(env);
-  const activeByLane = { manager: 0, streaming: 0, extraction: 0 };
-  for (const task of boardTasks) {
-    if (task.status === "in_progress" && activeByLane[task.lane] != null) {
-      activeByLane[task.lane] += 1;
-    }
-  }
   for (const chat of CHAT_TARGETS) {
     if (chat.id === INVESTIGATOR_ID && !(await investigatorAutomationEnabled(env))) {
       results.push({
@@ -1070,35 +1063,6 @@ async function chatWatchdog(env, force = false) {
           `🚨 **Chat watchdog** — **${chat.label}** sandbox is missing.`,
           GUARD_COMPONENTS,
         );
-      }
-
-      const lane = chat.label.toLowerCase();
-      const active = activeByLane[lane] || 0;
-      if (
-        result.action === "none" &&
-        ["finished", "idle"].includes(exec) &&
-        active > 0
-      ) {
-        const nudgeKey = `chat_nudge:${chat.id}`;
-        const lastNudge = await env.STATE.get(nudgeKey);
-        const cooldownMs = 10 * 60 * 1000;
-        if (!lastNudge || Date.now() - Date.parse(lastNudge) > cooldownMs) {
-          try {
-            await sendConversation(
-              env,
-              chat.id,
-              `Continue now — you have ${active} in-progress card(s) on the board. Pick the highest-priority one, read the exact notes, work it, verify live, and update the card. Do not stop while in-progress cards remain.`,
-            );
-            result.action = "nudged";
-            result.note = `Woke finished chat with ${active} in-progress card(s)`;
-            await env.STATE.put(nudgeKey, nowIso());
-          } catch (e) {
-            result.action = "nudge_failed";
-            result.error = String(e).slice(0, 240);
-          }
-        } else {
-          result.note = `Idle with ${active} in-progress card(s); nudge cooling down`;
-        }
       }
 
       results.push(result);
