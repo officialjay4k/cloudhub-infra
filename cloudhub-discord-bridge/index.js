@@ -988,6 +988,15 @@ async function chatWatchdog(env, force = false) {
   await env.STATE.put("chat_watchdog_lock", nowIso());
   const results = [];
   for (const chat of CHAT_TARGETS) {
+    if (chat.id === INVESTIGATOR_ID && !(await investigatorAutomationEnabled(env))) {
+      results.push({
+        id: chat.id,
+        label: chat.label,
+        action: "disabled",
+        note: "Investigator automation disabled",
+      });
+      continue;
+    }
     try {
       const data = await oh(env, "GET", `/api/v1/app-conversations?ids=${chat.id}`);
       const info = (Array.isArray(data) ? data : data.items || [])[0] || {};
@@ -1572,7 +1581,12 @@ async function handleFindingsAck(request, env) {
   return Response.json({ ok: true, updated });
 }
 
+async function investigatorAutomationEnabled(env) {
+  return (await env.STATE.get("investigator_automation")) !== "0";
+}
+
 async function maybeRunInvestigatorCheck(env, force = false) {
+  if (!(await investigatorAutomationEnabled(env))) return;
   if (!force) {
     const last = await env.STATE.get("last_investigator_check_at");
     if (last && Date.now() - Date.parse(last) < INVESTIGATOR_INTERVAL_MS) return;
