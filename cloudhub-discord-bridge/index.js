@@ -1095,11 +1095,16 @@ async function maybeNudgeProduction(env) {
     );
     const info = (Array.isArray(data) ? data : data.items || [])[0] || {};
     const exec = String(info.execution_status || "").toLowerCase();
-    if (!["finished", "idle"].includes(exec)) return;
+    const sandbox = String(info.sandbox_status || "").toUpperCase();
+    if (sandbox === "PAUSED" || sandbox === "MISSING") {
+      await ensureSandboxAwake(env, PRODUCTION_ID);
+    } else if (!["finished", "idle"].includes(exec)) {
+      return;
+    }
     await sendConversation(
       env,
       PRODUCTION_ID,
-      "CONTINUE — never stop. Audit `officialjay4k/cloudhub-opentesting`, the `officialjay4k/ReAnime` repo, and the public `ch.4kun.top` / `4kun.top` references read-only. Find the next real UI/feature/bug gap, fix it, verify it, commit and push immediately. If you think you are done, run a new audit pass (390/768/1440, keyboard/focus, a11y, performance, empty/error/loading, provider edge cases, data contracts) and keep improving. Do not stop until the user explicitly says stop.",
+      "CONTINUE — never stop. You may have been paused/resumed; keep the production build moving. Audit `officialjay4k/cloudhub-opentesting`, the `officialjay4k/ReAnime` repo, and the public `ch.4kun.top` / `4kun.top` references read-only. Find the next real UI/feature/bug gap, fix it, verify it, commit and push immediately. If you think you are done, run a new audit pass (390/768/1440, keyboard/focus, a11y, performance, empty/error/loading, provider edge cases, data contracts) and keep improving. Do not stop until the user explicitly says stop.",
     );
     await env.STATE.put("last_production_nudge_at", nowIso());
   } catch (e) {
