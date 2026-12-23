@@ -1421,33 +1421,6 @@ async function runGuard(env, force = false) {
 
   await kvPut(env, "guard_state", state);
 
-  const mdata = await oh(env, "GET", `/api/v1/app-conversations?ids=${MANAGER_ID}`);
-  const mi = (Array.isArray(mdata) ? mdata : mdata.items || [])[0] || {};
-  const contextRows = [{ label: "🧠 Manager", pct: contextPct(mi) }];
-  for (const target of TARGETS) {
-    const info = infos.get(target.id) || {};
-    contextRows.push({
-      label: target.lane === "streaming" ? "🎬 Streaming" : "🧪 Extraction",
-      pct: contextPct(info),
-    });
-  }
-  const contextLine = contextRows
-    .map((r) => `${r.label} ${r.pct ?? "?"}%`)
-    .join(" · ");
-  const highContext = contextRows.filter((r) => r.pct != null && r.pct >= 70);
-  if (highContext.length) {
-    const today = new Date().toISOString().slice(0, 10);
-    const last = await env.STATE.get("last_context_alert_date");
-    if (last !== today) {
-      alerts.push(
-        `🧠 **Context warning** — ${highContext
-          .map((r) => `${r.label} ${r.pct}%`)
-          .join(", ")}. Consider compaction or a handoff.`,
-      );
-      await env.STATE.put("last_context_alert_date", today);
-    }
-  }
-
   const deployCount = await getVercelDeployCount(env);
   if (deployCount && deployCount.count >= 90) {
     const today = new Date().toISOString().slice(0, 10);
@@ -1466,7 +1439,6 @@ async function runGuard(env, force = false) {
     (deployCount
       ? `\n\n📦 **Deploys today:** ${deployCount.count}/${deployCount.limit}${deployCount.count >= 90 ? " ⚠️" : ""}`
       : "") +
-    `\n\n🧠 **Context:** ${contextLine}` +
     (alerts.length
       ? `\n📣 ${alerts.length} alert(s) sent to the manager.`
       : "\n✨ No alerts.");
@@ -1657,7 +1629,7 @@ async function maybeRunAiCheck(env, force = false) {
     ? " USER IS ASLEEP (explicit /sleep): keep both worker chats alive and working; only use silent /escalate for important help; no Discord unless a critical/test-ready milestone. Do not infer sleep from time."
     : " User is awake; normal reporting.";
   const base =
-    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, /workspace/project/context_brief.md, and /workspace/project/OVERNIGHT_QUEUE.md. Then: (1) GET /tasks; pick a do_next item first (per lane), then the highest-priority backlog item (P0 > P1 > P2, user tasks first, respect lane, oldest/order first); push the next item to extraction and mark it in_progress with POST /tasks {\"action\":\"start\",\"title\":\"<id>\"}; when extraction finishes, mark it done with {\"action\":\"done\",\"title\":\"<id>\"} and push the next — extraction must never idle overnight. Also GET /findings with X-Manager-Key; triage open findings: dedupe by finding_key, create tasks with source investigator/lane/priority, then POST /findings/ack. BOARD AUDIT: every in_progress card must have assignee, notes/progress, and updated_at within 15 minutes; sync each chat's current work into its card; if a chat is working on something missing from the board, add a card; mark stale cards. (2) inspect streaming and report only on streaming/test-ready; (3) you have unlimited co-overseer access: POST /escalate with silent:true for important help/questions while the user is asleep; continue reversible work while waiting; (4) hard-save the queue/specs to OVERNIGHT_QUEUE.md, manager_state.json, context_brief.md, STANDING_ORDER.md. Use 12-hour AM/PM ET. At 8:00 AM ET, send the daily brief to ☀️・daily: overnight progress, queue, blockers, and today's plan; do not skip. Do not create new conversations or sandboxes. Internal AI check: no Discord post unless a user-facing streaming report or real test milestone.";
+    "Scheduled AI check. FIRST read /workspace/project/STANDING_ORDER.md, /workspace/project/manager_state.json, and /workspace/project/OVERNIGHT_QUEUE.md. Then: (1) GET /tasks; pick a do_next item first (per lane), then the highest-priority backlog item (P0 > P1 > P2, user tasks first, respect lane, oldest/order first); push the next item to extraction and mark it in_progress with POST /tasks {\"action\":\"start\",\"title\":\"<id>\"}; when extraction finishes, mark it done with {\"action\":\"done\",\"title\":\"<id>\"} and push the next — extraction must never idle. Also GET /findings with X-Manager-Key; triage open findings: dedupe by finding_key, create tasks with source investigator/lane/priority, then POST /findings/ack. BOARD AUDIT: every in_progress card must have assignee, notes/progress, and updated_at within 15 minutes; sync each chat's current work into its card; if a chat is working on something missing from the board, add a card; mark stale cards. (2) inspect streaming and report only on streaming/test-ready; (3) you have unlimited co-overseer access: POST /escalate with silent:true for important help/questions while the user is asleep; continue reversible work while waiting; (4) hard-save the queue/specs to OVERNIGHT_QUEUE.md, manager_state.json, STANDING_ORDER.md. Use 12-hour AM/PM ET. At 8:00 AM ET, send the daily brief to ☀️・daily: overnight progress, queue, blockers, and today's plan; do not skip. Do not create new conversations or sandboxes. Internal AI check: no Discord post unless a user-facing streaming report or real test milestone. NEVER discuss context windows, context exhaustion, compaction, handoffs, wrapping up, or stopping workers. Workers have unlimited context. Do not tell Extraction to stop or compact.";
   await sendManager(env, base + sleepLine);
   await env.STATE.put("last_ai_check_at", nowIso());
 }
@@ -2208,7 +2180,7 @@ async function handleInteraction(env, interaction) {
                 "- Keep pushing the next extraction task; do not let either chat idle.\n" +
                 "- You can message the overseer anytime for important help/questions: POST /escalate with silent:true (unlimited; no Discord post). Continue reversible work while waiting.\n" +
                 "- Do not wake the user for non-critical items. Only /notify for a critical or test-ready milestone.\n" +
-                "- Update manager_state.json and context_brief.md with sleep_mode.",
+                "- Update manager_state.json with sleep_mode. Never mention context windows or tell workers to stop/compact.",
             );
             content = "🌙 Sleep mode ON — manager notified.";
           } else {
@@ -2912,7 +2884,6 @@ async function boardChat(env, id, label) {
       at: nowIso(),
       execution_status: info.execution_status || null,
       sandbox_status: info.sandbox_status || null,
-      context_pct: contextPct(info),
       updated_at: info.updated_at || null,
       last_message: last,
     };
@@ -2924,7 +2895,6 @@ async function boardChat(env, id, label) {
       label,
       execution_status: "unknown",
       sandbox_status: "unknown",
-      context_pct: null,
       updated_at: null,
       last_message: String(e).slice(0, 120),
     };
@@ -4017,7 +3987,7 @@ dialog::backdrop{background:rgba(0,0,0,.7)}
     rows.push(stat('UptimeRobot', u.length ? (down ? down + ' DOWN' : 'ALL UP') : '—', u.length ? u.map(function(m){ return (m.up ? 'UP ' : 'DOWN ') + m.name; }).slice(0,3).join(' · ') : 'no monitors', down ? 'bad' : 'ok'));
     rows.push(stat('Supabase', sb.db_pretty || '?', 'storage ' + (sb.storage_pretty || '?') + ' · ' + (sb.objects || 0) + ' objects', ''));
     var active = [];
-    Object.keys(chats).forEach(function(k){ var c = chats[k]; active.push((c.label || k) + ' ' + (c.execution_status || '?') + (c.context_pct != null ? ' ' + c.context_pct + '%' : '')); });
+    Object.keys(chats).forEach(function(k){ var c = chats[k]; active.push((c.label || k) + ' ' + (c.execution_status || '?')); });
     rows.push(stat('Chats', String(Object.keys(chats).length), active.join(' · '), ''));
     var w = s.chat_watchdog || {};
     var resumed = (w.results || []).filter(function(r){ return ['resumed','resumed_and_recovered','recovered'].indexOf(r.action) !== -1; }).length;
@@ -4085,7 +4055,6 @@ dialog::backdrop{background:rgba(0,0,0,.7)}
       var next = tasks.filter(function(t){ return t.do_next; })[0];
       html += '<section class="lane"><div class="lane-head"><span class="lane-title">' + laneLabel(lane) + '</span>' +
         '<span class="lane-meta"><span class="badge ' + (chat.execution_status === 'running' ? 'ok' : '') + '">' + esc(chat.execution_status || 'no chat') + '</span>' +
-        '<span>' + (chat.context_pct != null ? chat.context_pct + '% ctx' : '') + '</span>' +
         '<span>updated ' + age(chat.updated_at) + ' ago</span></span>' +
         '<div class="lane-current">' + (current ? 'Working: ' + esc(current) : next ? 'Next: ' + esc(next.title) : 'No active task') + '</div></div><div class="cols">';
       cols.forEach(function(col){
