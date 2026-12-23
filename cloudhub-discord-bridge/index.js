@@ -11,6 +11,7 @@ const OPENHANDS_API = "https://app.all-hands.dev";
 const MANAGER_ID = "1160c9e5b0fa4e7daa05e954ef7b72dd";
 const INVESTIGATOR_ID = "8647e6c51a364025bda7f0a7e4777555";
 const OVERSEER_ID = "d9d51c45ed8e43ceb53aa911968d2bf3";
+const PRODUCTION_ID = "0ebfb0b7433445e78449a0fc05a3bcf8";
 const TARGETS = [
   {
     id: "f9a06c3c45114d6aba75da5168376877",
@@ -1080,6 +1081,30 @@ async function chatWatchdog(env, force = false) {
   await env.STATE.put("last_chat_watchdog_at", state.at);
   await env.STATE.delete("chat_watchdog_lock");
   return state;
+}
+
+async function maybeNudgeProduction(env) {
+  if ((await env.STATE.get("production_active")) === "0") return;
+  const last = await env.STATE.get("last_production_nudge_at");
+  if (last && Date.now() - Date.parse(last) < 15 * 60 * 1000) return;
+  try {
+    const data = await oh(
+      env,
+      "GET",
+      `/api/v1/app-conversations?ids=${PRODUCTION_ID}`,
+    );
+    const info = (Array.isArray(data) ? data : data.items || [])[0] || {};
+    const exec = String(info.execution_status || "").toLowerCase();
+    if (!["finished", "idle"].includes(exec)) return;
+    await sendConversation(
+      env,
+      PRODUCTION_ID,
+      "CONTINUE — you are not done. You only restored the Anikage base. Now audit `officialjay4k/cloudhub-opentesting`, the `officialjay4k/ReAnime` repo, and the live `ch.4kun.top` / `4kun.top` references read-only. Compare the actual UI/features, make a gap list, and improve the Anikage-based app. Push after every completed, verified item. Do not stop at a baseline restore.",
+    );
+    await env.STATE.put("last_production_nudge_at", nowIso());
+  } catch (e) {
+    console.error("production nudge:", e);
+  }
 }
 
 async function targetInfos(env) {
@@ -3340,6 +3365,11 @@ export default {
       await chatWatchdog(env);
     } catch (e) {
       console.error("chat watchdog:", e);
+    }
+    try {
+      await maybeNudgeProduction(env);
+    } catch (e) {
+      console.error("production keeper:", e);
     }
     try {
       await handleDiscordReplies(env);
