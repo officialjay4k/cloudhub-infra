@@ -989,6 +989,15 @@ async function chatWatchdog(env, force = false) {
   await env.STATE.put("chat_watchdog_lock", nowIso());
   const results = [];
   for (const chat of CHAT_TARGETS) {
+    if ((await env.STATE.get(`chat_hold:${chat.id}`)) === "1") {
+      results.push({
+        id: chat.id,
+        label: chat.label,
+        action: "held",
+        note: "Owner pause hold",
+      });
+      continue;
+    }
     if (chat.id === INVESTIGATOR_ID && !(await investigatorAutomationEnabled(env))) {
       results.push({
         id: chat.id,
