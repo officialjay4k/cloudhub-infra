@@ -1085,8 +1085,6 @@ async function chatWatchdog(env, force = false) {
 
 async function maybeNudgeProduction(env) {
   if ((await env.STATE.get("production_active")) === "0") return;
-  const last = await env.STATE.get("last_production_nudge_at");
-  if (last && Date.now() - Date.parse(last) < 15 * 60 * 1000) return;
   try {
     const data = await oh(
       env,
@@ -1096,10 +1094,13 @@ async function maybeNudgeProduction(env) {
     const info = (Array.isArray(data) ? data : data.items || [])[0] || {};
     const exec = String(info.execution_status || "").toLowerCase();
     const sandbox = String(info.sandbox_status || "").toUpperCase();
-    if (sandbox === "PAUSED" || sandbox === "MISSING") {
+    const paused = sandbox === "PAUSED" || sandbox === "MISSING";
+    if (paused) {
       await ensureSandboxAwake(env, PRODUCTION_ID);
-    } else if (!["finished", "idle"].includes(exec)) {
-      return;
+    } else {
+      const last = await env.STATE.get("last_production_nudge_at");
+      if (last && Date.now() - Date.parse(last) < 15 * 60 * 1000) return;
+      if (!["finished", "idle"].includes(exec)) return;
     }
     await sendConversation(
       env,
