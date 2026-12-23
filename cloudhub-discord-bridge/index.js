@@ -1099,7 +1099,7 @@ async function maybeNudgeProduction(env) {
     await sendConversation(
       env,
       PRODUCTION_ID,
-      "CONTINUE — you are not done. You only restored the Anikage base. Now audit `officialjay4k/cloudhub-opentesting`, the `officialjay4k/ReAnime` repo, and the live `ch.4kun.top` / `4kun.top` references read-only. Compare the actual UI/features, make a gap list, and improve the Anikage-based app. Push after every completed, verified item. Do not stop at a baseline restore.",
+      "CONTINUE — never stop. Audit `officialjay4k/cloudhub-opentesting`, the `officialjay4k/ReAnime` repo, and the public `ch.4kun.top` / `4kun.top` references read-only. Find the next real UI/feature/bug gap, fix it, verify it, commit and push immediately. If you think you are done, run a new audit pass (390/768/1440, keyboard/focus, a11y, performance, empty/error/loading, provider edge cases, data contracts) and keep improving. Do not stop until the user explicitly says stop.",
     );
     await env.STATE.put("last_production_nudge_at", nowIso());
   } catch (e) {
