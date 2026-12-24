@@ -963,6 +963,18 @@ async function ensureSandboxAwake(env, id) {
   }
 }
 
+
+async function maybeContinueParity(env) {
+  const last = await env.STATE.get("last_parity_nudge");
+  if (last && Date.now() - Date.parse(last) < 15 * 60 * 1000) return;
+  await env.STATE.put("last_parity_nudge", nowIso());
+  await sendConversation(
+    env,
+    OVERSEER_ID,
+    "CONTINUE CLOUDHUB PORTING: check the latest main deploy, verify the profile watchlist tabs, nameplates, notifications/comments PFPs, friends presence, shop, and all 9 users. Fix directly; do not stop for a status-only reply. Performance pass waits for the owner."
+  );
+}
+
 async function sendManager(env, text) {
   await sendConversation(env, MANAGER_ID, text);
 }
@@ -3350,6 +3362,11 @@ export default {
       await chatWatchdog(env);
     } catch (e) {
       console.error("chat watchdog:", e);
+    }
+    try {
+      await maybeContinueParity(env);
+    } catch (e) {
+      console.error("parity nudge:", e);
     }
     try {
       await maybeNudgeProduction(env);
