@@ -975,6 +975,31 @@ async function maybeContinueParity(env) {
   );
 }
 
+
+async function maybeNightShift(env) {
+  if ((await env.STATE.get("night_shift_enabled")) !== "1") return;
+  const last = await env.STATE.get("last_night_nudge");
+  if (last && Date.now() - Date.parse(last) < 10 * 60 * 1000) return;
+  await env.STATE.put("last_night_nudge", nowIso());
+  let health = "unreachable";
+  try {
+    const res = await fetch("https://ch.4kun.top/api/v1/health", {
+      headers: { "user-agent": "cloudhub-night-shift" }
+    });
+    if (res.ok) {
+      const d = await res.json();
+      health = `${d.build?.commit ?? "?"} ${d.status ?? "?"} backend=${d.backend ?? "?"} failover=${d.failover ?? "?"}`;
+    } else health = `HTTP ${res.status}`;
+  } catch (e) {
+    health = String(e).slice(0, 120);
+  }
+  await sendConversation(
+    env,
+    OVERSEER_ID,
+    `NIGHT SHIFT CONTINUE — ${health}. Keep improving CloudHub until morning: inspect live pages, fix regressions, improve performance, run tests, and deploy. Do not stop for a status-only reply.`
+  );
+}
+
 async function sendManager(env, text) {
   await sendConversation(env, MANAGER_ID, text);
 }
@@ -3367,6 +3392,11 @@ export default {
       await maybeContinueParity(env);
     } catch (e) {
       console.error("parity nudge:", e);
+    }
+    try {
+      await maybeNightShift(env);
+    } catch (e) {
+      console.error("night shift:", e);
     }
     try {
       await maybeNudgeProduction(env);
